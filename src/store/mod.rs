@@ -1836,12 +1836,12 @@ pub(crate) fn approval_message(
             crate::wakterm::form::actions(approval, form_state),
         );
     }
-    // Only a command approval or a Devin or Muse permission prompt
+    // Only a command approval or a Devin, Muse or agy permission prompt
     // asks to approve something; every other kind, including ones
     // Panetone does not know, is a choice the agent is waiting on.
     let mut body = if matches!(
         approval.kind.as_str(),
-        "command_approval" | "devin_permission" | "muse_permission"
+        "command_approval" | "devin_permission" | "muse_permission" | "agy_permission"
     ) {
         "Approval needed".to_string()
     } else {
