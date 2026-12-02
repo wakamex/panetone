@@ -2191,55 +2191,6 @@ fn ingest_event(
             outcome.remember_last_agent(candidate);
         }
     }
-    // A prompt typed straight into the agent's pane is the owner talking, so
-    // the route's chat shows it, as it shows a message sent there.
-    if let Some(route) = route
-        && let Some(text) = typed_in_pane(event)
-        && !(event
-            .observed_at_ms()
-            .is_some_and(|observed| now_ms - observed > STALE_OUTPUT_MS)
-            && !is_latest_turn(transaction, event)?)
-        // It goes where the agent's answer goes, unless that is a group other
-        // people read.
-        && let Some((kind, destination)) = route
-            .output_destination(preferences.get(&route.id.to_string()).map(String::as_str))
-            .filter(|(kind, destination)| !route.is_shared(*kind, destination))
-            .or_else(|| route.private_destination())
-    {
-        let namespace = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            b"https://panetone.dev/terminal-input/v1",
-        );
-        let id = EffectId::new(Uuid::new_v5(
-            &namespace,
-            format!("{}\0{}", event.incarnation_id, event.event_id).as_bytes(),
-        ));
-        let item = OutboxItem {
-            id,
-            route_id: Some(route.id),
-            sender_harness: None,
-            source_agent: None,
-            kind,
-            destination,
-            body: format!("[via terminal] {text}"),
-            attachments: Vec::new(),
-            actions: Vec::new(),
-            state: OutboxState::Pending,
-            attempts: 0,
-            last_error: None,
-            external_receipt: None,
-            uncertain_attempts: 0,
-            part: None,
-            owner: Some(crate::domain::OwnerPost {
-                request: id,
-                via: "terminal".into(),
-            }),
-            turn_end: None,
-        };
-        for chunk in crate::domain::chunk_outbox(item) {
-            enqueue_outbox(transaction, None, &chunk, now_ms)?;
-        }
-    }
     // A turn's start ends the agent's previous turn; one that never reported
     // its end, as when a mux restart or a crash cut it off, gives a room
     // member's last message from it to the room.
@@ -2426,26 +2377,6 @@ fn member_room_answer(
     Ok(Some(
         replies::find_tags(&text).map_or(text, |tagged| tagged.clean),
     ))
-}
-
-/// The text of an input the owner typed straight into the agent's pane: one
-/// Wakterm recorded with its text and no request, since everything sent
-/// through Wakterm, by Panetone or any other tool, carries a request ID.
-pub fn typed_in_pane(event: &EventRecord) -> Option<&str> {
-    if event.kind != "input_accepted"
-        || event
-            .fields
-            .get("request_id")
-            .is_some_and(|value| !value.is_null())
-    {
-        return None;
-    }
-    event
-        .fields
-        .get("text")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
 }
 
 /// The last message an agent wrote in the turn of `event` before it, from the
