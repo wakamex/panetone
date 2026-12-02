@@ -4116,13 +4116,15 @@ fn reminder_body(owed: &[ReplyDebt], invalid: &[ReplyMessage]) -> String {
 /// Whether ingesting an event needs the agents' current routes: for visible
 /// output, a question, a lifecycle change, a turn's end, which records the
 /// turn for the feed, posts a room member's answer, and tells the owner when
-/// their message got none, or a turn's start, which ends a previous room turn
-/// that was cut off.
+/// their message got none, a turn's start, which ends a previous room turn
+/// that was cut off, or a prompt typed into the pane, which the route's chat
+/// shows.
 fn needs_routes(event: &crate::wakterm::EventRecord) -> bool {
     matches!(
         event.kind.as_str(),
         "agent_lifecycle" | "approval_requested" | "turn_final" | "turn_started"
-    ) || event.visible_output_body().is_ok_and(|body| body.is_some())
+    ) || crate::store::typed_in_pane(event).is_some()
+        || event.visible_output_body().is_ok_and(|body| body.is_some())
 }
 
 /// The most text of room messages one prompt carries; a longer backlog keeps
