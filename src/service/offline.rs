@@ -1033,6 +1033,7 @@ impl OfflineService {
                     after_sequence: 0,
                     created_at_ms: now_ms,
                     state: "open".into(),
+                    deferred_until_ms: None,
                 })
                 .await?;
         }

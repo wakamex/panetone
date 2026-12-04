@@ -1430,6 +1430,7 @@ async fn a_tagged_message_settles_the_reply_its_agent_owes() {
         after_sequence: 0,
         created_at_ms: 1,
         state: "open".into(),
+        deferred_until_ms: None,
     };
     store
         .open_reply_debt(debt(0xaaaa_aaaa_u128 << 96))

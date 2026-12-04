@@ -54,6 +54,20 @@ pub struct ReplyDebt {
     pub created_at_ms: i64,
     /// `open`, `replied` or `cancelled`.
     pub state: String,
+    /// No reminder before this time: the agent's last progress update said
+    /// the answer is still being worked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until_ms: Option<i64>,
+}
+
+/// How long a progress update without a time quiets reminders.
+pub const DEFAULT_PROGRESS_DEFERRAL_MS: i64 = 4 * 60 * 60 * 1000;
+
+impl ReplyDebt {
+    /// Whether a reminder about this debt may be sent now.
+    pub fn remindable(&self, now_ms: i64) -> bool {
+        self.deferred_until_ms.is_none_or(|until| until <= now_ms)
+    }
 }
 
 /// A tagged message on its way to the sender, or a tag that matched no debt.
@@ -187,7 +201,57 @@ pub(super) fn cancel_debt(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TagKind {
     Final,
-    Progress,
+    /// A progress update, with how long to hold reminders when it says so.
+    Progress(Option<Deferral>),
+}
+
+/// Until when a progress update holds reminders.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Deferral {
+    /// A local date and time, as milliseconds since the epoch.
+    Until(i64),
+    /// A span from when the update is recorded, in milliseconds.
+    For(i64),
+}
+
+/// Reads a progress tag's `until YYYY-MM-DD HH:MM` (local time) or
+/// `for 18h` (also `90m`, `2d` and combinations such as `1h30m`).
+fn parse_deferral(words: &[&str]) -> Option<Deferral> {
+    match words {
+        ["until", rest @ ..] if !rest.is_empty() => {
+            let text = rest.join(" ");
+            [
+                "%Y-%m-%d %H:%M",
+                "%Y-%m-%dT%H:%M",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%S",
+            ]
+            .iter()
+            .find_map(|format| chrono::NaiveDateTime::parse_from_str(&text, format).ok())
+            .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+            .map(|time| Deferral::Until(time.timestamp_millis()))
+        }
+        ["for", span] => {
+            let mut total = 0_i64;
+            let mut number = String::new();
+            for character in span.chars() {
+                if character.is_ascii_digit() {
+                    number.push(character);
+                    continue;
+                }
+                let unit = match character {
+                    'm' => 60_000,
+                    'h' => 3_600_000,
+                    'd' => 86_400_000,
+                    _ => return None,
+                };
+                total += number.parse::<i64>().ok()? * unit;
+                number.clear();
+            }
+            (number.is_empty() && total > 0).then_some(Deferral::For(total))
+        }
+        _ => None,
+    }
 }
 
 /// The reply and progress tags in one message.
@@ -228,14 +292,21 @@ pub(super) fn find_tags(body: &str) -> Option<Tagged> {
             .strip_prefix("[panetone:")
             .and_then(|rest| rest.strip_suffix(']'))
             .and_then(|inner| {
-                let (name, id) = inner.split_once(' ').unwrap_or((inner, ""));
-                let kind = match name {
+                let words = inner.split_whitespace().collect::<Vec<_>>();
+                let (name, rest) = words.split_first()?;
+                // A request ID, if named, comes first, then any deferral.
+                let (id, rest) = match rest.split_first() {
+                    Some((first, after)) if *first != "until" && *first != "for" => {
+                        (Some((*first).to_owned()), after)
+                    }
+                    _ => (None, rest),
+                };
+                let kind = match *name {
                     "reply" => TagKind::Final,
-                    "progress" => TagKind::Progress,
+                    "progress" => TagKind::Progress(parse_deferral(rest)),
                     _ => return None,
                 };
-                let id = id.trim();
-                Some((kind, (!id.is_empty()).then(|| id.to_owned())))
+                Some((kind, id))
             });
         match tag {
             Some(tag) if !indented => {
@@ -344,7 +415,7 @@ pub(super) fn record_tag(
         kind: match (debt, kind) {
             (None, _) => "invalid",
             (Some(_), TagKind::Final) => "final",
-            (Some(_), TagKind::Progress) => "progress",
+            (Some(_), TagKind::Progress(_)) => "progress",
         }
         .into(),
         agent_id: agent_id.into(),
@@ -366,8 +437,29 @@ pub(super) fn record_tag(
             now_ms,
         ],
     )?;
-    if let (Some(debt), TagKind::Final) = (debt, kind) {
-        set_debt_state(transaction, &debt.request_id.to_string(), "replied", now_ms)?;
+    match (debt, kind) {
+        (Some(debt), TagKind::Final) => {
+            set_debt_state(transaction, &debt.request_id.to_string(), "replied", now_ms)?;
+        }
+        (Some(debt), TagKind::Progress(deferral)) => {
+            let until = match deferral {
+                Some(Deferral::Until(until)) => until,
+                Some(Deferral::For(span)) => now_ms + span,
+                None => now_ms + DEFAULT_PROGRESS_DEFERRAL_MS,
+            };
+            let mut deferred = debt.clone();
+            deferred.deferred_until_ms = Some(until);
+            transaction.execute(
+                "UPDATE reply_debts SET record_json = ?2, updated_at_ms = ?3
+                 WHERE request_id = ?1 AND state = 'open'",
+                params![
+                    debt.request_id.to_string(),
+                    serde_json::to_string(&deferred)?,
+                    now_ms
+                ],
+            )?;
+        }
+        _ => {}
     }
     Ok(debt.is_some())
 }
@@ -571,10 +663,97 @@ pub(super) fn record_reminder(
 
 #[cfg(test)]
 mod tests {
-    use super::{TagKind, find_tags};
+    use super::*;
+    use rusqlite::Connection;
 
     fn find_tag(body: &str) -> Option<(TagKind, Option<String>, String)> {
         find_tags(body).map(|tagged| tagged.sections[0].clone())
+    }
+
+    #[test]
+    fn a_progress_tag_can_say_how_long_to_hold_reminders() {
+        let kind = |body: &str| find_tag(body).map(|(kind, id, _)| (kind, id));
+        assert_eq!(
+            kind("Running.\n[panetone:progress for 18h]"),
+            Some((TagKind::Progress(Some(Deferral::For(18 * 3_600_000))), None))
+        );
+        assert_eq!(
+            kind("Running.\n[panetone:progress 1a2b3c4d for 1h30m]"),
+            Some((
+                TagKind::Progress(Some(Deferral::For(90 * 60_000))),
+                Some("1a2b3c4d".into())
+            ))
+        );
+        let until = chrono::NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            kind("Running.\n[panetone:progress until 2026-12-04 15:00]"),
+            Some((TagKind::Progress(Some(Deferral::Until(until))), None))
+        );
+        // A time it cannot read holds reminders for the default span.
+        assert_eq!(
+            kind("Running.\n[panetone:progress for soon]"),
+            Some((TagKind::Progress(None), None))
+        );
+        assert_eq!(
+            kind("Running.\n[panetone:progress]"),
+            Some((TagKind::Progress(None), None))
+        );
+    }
+
+    #[test]
+    fn a_progress_update_holds_reminders_until_its_time() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection
+            .execute_batch("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let route = RouteId::new(uuid::Uuid::from_u128(1));
+        let debt = ReplyDebt {
+            request_id: crate::domain::WorkflowId::new(uuid::Uuid::from_u128(2)),
+            source: "re-opus".into(),
+            source_route_id: route,
+            source_agent: crate::domain::AgentBinding {
+                agent_id: "source".into(),
+                incarnation_id: "i".into(),
+                harness: "claude".into(),
+                pane_id: None,
+            },
+            target: "revng".into(),
+            target_route_id: route,
+            target_agent_id: "agent".into(),
+            summary: "v17 review".into(),
+            after_sequence: 0,
+            created_at_ms: 0,
+            state: "open".into(),
+            deferred_until_ms: None,
+        };
+        open_debt(&mut connection, debt).unwrap();
+        let transaction = connection.transaction().unwrap();
+        let effect = EffectId::new(uuid::Uuid::from_u128(3));
+        assert!(
+            record_tag(
+                &transaction,
+                effect,
+                "agent",
+                route,
+                TagKind::Progress(Some(Deferral::For(18 * 3_600_000))),
+                None,
+                "v18 lands tomorrow",
+                1_000,
+            )
+            .unwrap()
+        );
+        let held = open_debts(&transaction).unwrap().remove(0);
+        assert_eq!(held.deferred_until_ms, Some(1_000 + 18 * 3_600_000));
+        assert!(!held.remindable(1_000 + 3_600_000));
+        assert!(held.remindable(1_000 + 18 * 3_600_000));
     }
 
     #[test]
@@ -586,7 +765,7 @@ mod tests {
         assert_eq!(
             find_tag("[panetone:progress 1a2b3c4d]\nStill running."),
             Some((
-                TagKind::Progress,
+                TagKind::Progress(None),
                 Some("1a2b3c4d".into()),
                 "Still running.".into()
             ))

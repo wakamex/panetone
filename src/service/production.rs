@@ -1508,7 +1508,10 @@ impl ProductionService {
             done += usize::from(self.send_reply(&live, message).await?);
         }
         let mut agents = BTreeMap::<String, Vec<ReplyDebt>>::new();
-        for debt in debts {
+        // A debt whose agent said, with a progress update, that it is still
+        // working is not raised again until that update's time is up.
+        let now = now_ms();
+        for debt in debts.into_iter().filter(|debt| debt.remindable(now)) {
             agents
                 .entry(debt.target_agent_id.clone())
                 .or_default()
@@ -4153,7 +4156,7 @@ fn reminder_body(owed: &[ReplyDebt], invalid: &[ReplyMessage]) -> String {
         body.push_str(&format!("Your last tag was not used: {}.\n", message.body));
     }
     body.push_str(
-        "\nWhen you have the answer, write it in your normal output with [panetone:reply] on its own line outside code, adding the request ID when you owe several, for example [panetone:reply 1a2b3c4d]. A reply that you cannot do it counts as an answer. [panetone:progress] sends an update and keeps the request open. If the work is still running, send a progress update or nothing; you are reminded again only after something else wakes you.",
+        "\nWhen you have the answer, write it in your normal output with [panetone:reply] on its own line outside code, adding the request ID when you owe several, for example [panetone:reply 1a2b3c4d]. A reply that you cannot do it counts as an answer. [panetone:progress] sends an update and keeps the request open. If the work is still running, send a progress update saying when you expect the answer, as [panetone:progress until 2026-12-04 15:00] (local time) or [panetone:progress for 18h], adding the request ID first when you owe several; you are not reminded about that request again until then, or for 4 hours when the update names no time.",
     );
     body
 }
@@ -5971,6 +5974,7 @@ fi
                 after_sequence: 0,
                 created_at_ms: 1,
                 state: "open".into(),
+                deferred_until_ms: None,
             })
             .await
             .unwrap();
@@ -6720,6 +6724,7 @@ fi
                 after_sequence: 0,
                 created_at_ms: 1,
                 state: "open".into(),
+                deferred_until_ms: None,
             })
             .await
             .unwrap();
