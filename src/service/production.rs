@@ -781,10 +781,9 @@ impl ProductionService {
             return Ok(settled);
         }
         let live = self.live_routes().await.map_err(error_string)?;
-        let mut attempted = 0;
-        // The store lists queued work oldest first, and each pass offers an
-        // agent only its oldest message, so a target receives them in order.
-        let mut offered = BTreeSet::new();
+        // The store lists queued work oldest first. Each agent's waiting
+        // messages are gathered in that order, so it receives them in order.
+        let mut waiting: Vec<(Route, AgentBinding, Vec<crate::store::StoredWorkflow>)> = Vec::new();
         for workflow in workflows {
             let Some(route) = self
                 .store
@@ -801,9 +800,16 @@ impl ProductionService {
             else {
                 continue;
             };
-            if !offered.insert(binding.agent_id.clone()) {
-                continue;
+            match waiting
+                .iter_mut()
+                .find(|(_, agent, _)| agent.agent_id == binding.agent_id)
+            {
+                Some((_, _, queued)) => queued.push(workflow),
+                None => waiting.push((route, binding, vec![workflow])),
             }
+        }
+        let mut attempted = 0;
+        for (route, binding, queued) in waiting {
             // Wakterm would only refuse an agent in the middle of a turn, so
             // its queued messages wait without asking until the turn ends.
             if live.is_working(&binding) {
@@ -811,31 +817,70 @@ impl ProductionService {
             }
             let live_route = route.with_agent(binding);
             attempted += 1;
-            match self
+            // One-way messages that waited together go in one prompt, so the
+            // agent answers them once; a message that asks for a reply goes
+            // on its own, after the ones before it.
+            let batch = queued
+                .iter()
+                .take_while(|workflow| !workflow.command.return_final)
+                .collect::<Vec<_>>();
+            if batch.len() > 1 {
+                let ids = batch
+                    .iter()
+                    .map(|workflow| workflow.command.id)
+                    .collect::<Vec<_>>();
+                match self
+                    .workflows
+                    .retry_busy_batch(&ids, &live_route, now_ms())
+                    .await
+                {
+                    Ok(outcomes) => {
+                        for ((_, outcome), workflow) in outcomes.into_iter().zip(&batch) {
+                            self.settle_busy_outcome(&live, workflow, outcome).await?;
+                        }
+                    }
+                    Err(ServiceError::RouteUnavailable(_)) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+                continue;
+            }
+            let workflow = &queued[0];
+            let outcome = self
                 .workflows
                 .retry_busy_target(workflow.command.id, &live_route, now_ms())
-                .await
-            {
-                Ok(_) | Err(ServiceError::RouteUnavailable(_)) => {}
-                Err(ServiceError::AdmissionFailed(
-                    state @ (WorkflowState::Failed | WorkflowState::Indeterminate),
-                )) => {
-                    self.tell_sender_queued_send_ended(&live, &workflow, state, "")
-                        .await?;
-                }
-                Err(ServiceError::AdmissionRejected {
-                    state: state @ (WorkflowState::Failed | WorkflowState::Indeterminate),
-                    status,
-                    detail,
-                }) => {
-                    let detail = format!("{status:?}: {detail}");
-                    self.tell_sender_queued_send_ended(&live, &workflow, state, &detail)
-                        .await?;
-                }
-                Err(error) => return Err(error.to_string()),
-            }
+                .await;
+            self.settle_busy_outcome(&live, workflow, outcome).await?;
         }
         Ok(attempted)
+    }
+
+    /// Handles a queued message's delivery attempt: a sender told its message
+    /// was queued hears when it was not delivered after all.
+    async fn settle_busy_outcome(
+        &self,
+        live: &LiveRouteSnapshot,
+        workflow: &crate::store::StoredWorkflow,
+        outcome: Result<crate::service::ServiceAck, ServiceError>,
+    ) -> Result<(), String> {
+        match outcome {
+            Ok(_) | Err(ServiceError::RouteUnavailable(_)) => Ok(()),
+            Err(ServiceError::AdmissionFailed(
+                state @ (WorkflowState::Failed | WorkflowState::Indeterminate),
+            )) => {
+                self.tell_sender_queued_send_ended(live, workflow, state, "")
+                    .await
+            }
+            Err(ServiceError::AdmissionRejected {
+                state: state @ (WorkflowState::Failed | WorkflowState::Indeterminate),
+                status,
+                detail,
+            }) => {
+                let detail = format!("{status:?}: {detail}");
+                self.tell_sender_queued_send_ended(live, workflow, state, &detail)
+                    .await
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Tells the agent that sent a queued message that it was not delivered.
@@ -7976,7 +8021,8 @@ fi
             )
             .await
             .unwrap();
-        // A later message for the same target waits behind the earlier one.
+        // A later message for the same target waits with the earlier one, and
+        // both go in one prompt once the target is idle.
         let later_id = WorkflowId::new(Uuid::from_u128(905));
         workflows
             .submit(
@@ -8022,8 +8068,18 @@ fi
                 .unwrap()
                 .workflow
                 .state,
-            WorkflowState::AwaitingTargetIdle
+            WorkflowState::Completed
         );
+        let to_success = workflows
+            .wakterm()
+            .calls()
+            .into_iter()
+            .filter(|call| call.binding.agent_id == "agent-success")
+            .collect::<Vec<_>>();
+        assert_eq!(to_success.len(), 1, "one prompt carries both messages");
+        let prompt = &to_success[0].prompt;
+        assert!(prompt.starts_with("2 messages arrived while you were busy, oldest first:"));
+        assert!(prompt.find("request 904").unwrap() < prompt.find("request 905").unwrap());
         assert_eq!(
             store
                 .get_workflow(failed_id)
@@ -8081,7 +8137,8 @@ fi
             .count();
         // Asked again, the fake's next receipt would have delivered it.
         assert_eq!(asked_working, 0, "the working agent was asked again");
-        assert_eq!(store.status().await.unwrap().awaiting_target_idle, 2);
+        // Only the working agent's message still waits.
+        assert_eq!(store.status().await.unwrap().awaiting_target_idle, 1);
         drop(service);
         drop(workflows);
         store.shutdown().await.unwrap();

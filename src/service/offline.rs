@@ -623,6 +623,182 @@ impl OfflineService {
             .await
     }
 
+    /// Delivers several one-way sends queued for an idle agent as one prompt,
+    /// oldest first, so the agent reads everything that waited and answers
+    /// once instead of taking a turn for each. Each send keeps its own record:
+    /// Wakterm's receipt for the combined prompt is recorded on each under its
+    /// own request ID. Returns each send's outcome, in order.
+    pub async fn retry_busy_batch(
+        &self,
+        workflow_ids: &[WorkflowId],
+        current_target: &Route,
+        now_ms: i64,
+    ) -> Result<Vec<(WorkflowId, Result<ServiceAck, ServiceError>)>, ServiceError> {
+        let target = available_agent(current_target)?;
+        let target_channel = channel_destination(current_target)?;
+        let mut records = Vec::new();
+        for id in workflow_ids {
+            let record = self
+                .store
+                .get_workflow(*id)
+                .await?
+                .ok_or(ServiceError::NotPending)?;
+            if record.workflow.state != WorkflowState::AwaitingTargetIdle
+                || record.workflow.target_route_id != current_target.id
+                || record.command.return_final
+            {
+                return Err(ServiceError::NotPending);
+            }
+            records.push(record);
+        }
+        for record in &mut records {
+            transition(
+                &self.store,
+                record,
+                WorkflowState::AdmissionPrepared,
+                now_ms,
+            )
+            .await?;
+        }
+        // Read before anything is typed, so the target's record of taking the
+        // messages cannot come before it.
+        let after_sequence = self
+            .store
+            .get_metadata("wakterm_event_cursor".into())
+            .await?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        let prompt = format!(
+            "{} messages arrived while you were busy, oldest first:\n\n{}",
+            records.len(),
+            records
+                .iter()
+                .map(|record| FakeWakterm::envelope(
+                    &record.command,
+                    &record.workflow.observed_source.harness,
+                    &target.harness,
+                ))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
+        let namespace = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            b"https://panetone.dev/busy-batch/v1",
+        );
+        let batch_id = EffectId::new(uuid::Uuid::new_v5(
+            &namespace,
+            records
+                .iter()
+                .map(|record| record.command.id.to_string())
+                .collect::<Vec<_>>()
+                .join("\0")
+                .as_bytes(),
+        ));
+        let started = std::time::Instant::now();
+        let admission = self
+            .wakterm
+            .admit(batch_id, &target, prompt.clone(), false, 0)
+            .await;
+        let now_ms = now_ms + i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        let mut outcomes = Vec::new();
+        let receipt = match admission {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                tracing::warn!(%error, "a batch of queued sends became indeterminate");
+                for mut record in records {
+                    transition(
+                        &self.store,
+                        &mut record,
+                        WorkflowState::Indeterminate,
+                        now_ms,
+                    )
+                    .await?;
+                    self.post_target_status(
+                        &record,
+                        target_channel.clone(),
+                        "delivery-failed",
+                        &format!("DELIVERY INDETERMINATE: {error}"),
+                        now_ms,
+                    )
+                    .await?;
+                    outcomes.push((
+                        record.command.id,
+                        Err(ServiceError::AdmissionFailed(WorkflowState::Indeterminate)),
+                    ));
+                }
+                return Ok(outcomes);
+            }
+        };
+        for mut record in records {
+            let id = record.command.id;
+            let own = crate::domain::AdmissionReceipt {
+                request_id: record.workflow.target_effect_id,
+                ..receipt.clone()
+            };
+            // Written but not seen taken: it waits for the agent's record of
+            // the combined prompt, by the batch's request or its hash.
+            if receipt.status == AdmissionStatus::Indeterminate
+                && receipt.prompt_written == Some(true)
+            {
+                record.workflow.record_target_receipt(&own, &target)?;
+                record.proof = Some(DeliveryProof {
+                    agent_id: target.agent_id.clone(),
+                    after_sequence,
+                    input_sha256: DeliveryProof::input_sha256(&prompt),
+                    tab_expanded_sha256: DeliveryProof::tab_expanded_sha256(&prompt),
+                    deadline_ms: now_ms + SEND_PROOF_WINDOW_MS,
+                    detail: receipt.detail.clone().unwrap_or_else(|| {
+                        "Wakterm wrote it but did not see the agent start".into()
+                    }),
+                    request_id: Some(batch_id.to_string()),
+                });
+                record.workflow.submitted_target = Some(target.clone());
+                transition(&self.store, &mut record, WorkflowState::Submitted, now_ms).await?;
+                let ack = ServiceAck::submitted(&record.command);
+                outcomes.push((
+                    id,
+                    self.complete_submission(record, target_channel.clone(), ack, now_ms)
+                        .await,
+                ));
+                continue;
+            }
+            let expected = record.workflow.state;
+            let state = record.workflow.apply_target_receipt(&own, &target)?;
+            record.updated_at_ms = now_ms;
+            self.store.save_workflow(record.clone(), expected).await?;
+            let outcome = match state {
+                WorkflowState::AwaitingTargetIdle => Ok(ServiceAck::queued(&record.command)),
+                WorkflowState::Submitted => {
+                    let ack = ServiceAck::submitted(&record.command);
+                    self.complete_submission(record, target_channel.clone(), ack, now_ms)
+                        .await
+                }
+                WorkflowState::Indeterminate | WorkflowState::Failed => {
+                    let detail = receipt
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "no admission detail was provided".into());
+                    self.post_target_status(
+                        &record,
+                        target_channel.clone(),
+                        "delivery-failed",
+                        &format!("DELIVERY FAILED: {:?}: {detail}", receipt.status),
+                        now_ms,
+                    )
+                    .await?;
+                    Err(ServiceError::AdmissionRejected {
+                        state,
+                        status: receipt.status,
+                        detail,
+                    })
+                }
+                state => Err(ServiceError::AdmissionFailed(state)),
+            };
+            outcomes.push((id, outcome));
+        }
+        Ok(outcomes)
+    }
+
     async fn admit_target(
         &self,
         mut record: StoredWorkflow,
