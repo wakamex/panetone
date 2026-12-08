@@ -809,10 +809,19 @@ impl ProductionService {
             }
         }
         let mut attempted = 0;
+        let now = now_ms();
         for (route, binding, queued) in waiting {
             // Wakterm would only refuse an agent in the middle of a turn, so
             // its queued messages wait without asking until the turn ends.
-            if live.is_working(&binding) {
+            // Its agent list can go on showing a turn that never started,
+            // so a message is still offered once its last try is a minute old.
+            if live.is_working(&binding)
+                && queued
+                    .iter()
+                    .map(|workflow| workflow.updated_at_ms)
+                    .max()
+                    .is_some_and(|last| now - last < BUSY_REPROBE_MS)
+            {
                 continue;
             }
             let live_route = route.with_agent(binding);
@@ -4172,6 +4181,10 @@ fn needs_routes(event: &crate::wakterm::EventRecord) -> bool {
         "agent_lifecycle" | "approval_requested" | "turn_final" | "turn_started"
     ) || event.visible_output_body().is_ok_and(|body| body.is_some())
 }
+
+/// How long a queued message waits between offers to an agent Wakterm's
+/// agent list shows in a turn, in case the list is wrong.
+const BUSY_REPROBE_MS: i64 = 60_000;
 
 /// The most text of room messages one prompt carries; a longer backlog keeps
 /// its newest messages.
@@ -8041,7 +8054,12 @@ fi
         // An agent Wakterm lists as mid-turn is not asked until it is idle.
         let working_id = WorkflowId::new(Uuid::from_u128(906));
         workflows
-            .submit(command(906, &working_target), &source, &working_target, 40)
+            .submit(
+                command(906, &working_target),
+                &source,
+                &working_target,
+                now_ms(),
+            )
             .await
             .unwrap();
         let service = ProductionService {
@@ -8144,6 +8162,23 @@ fi
         assert_eq!(asked_working, 0, "the working agent was asked again");
         // Only the working agent's message still waits.
         assert_eq!(store.status().await.unwrap().awaiting_target_idle, 1);
+        // Wakterm's agent list can show a turn that never started, so a
+        // message whose last try is a minute old is offered anyway.
+        let mut stale = store.get_workflow(working_id).await.unwrap().unwrap();
+        stale.updated_at_ms -= BUSY_REPROBE_MS;
+        let state = stale.workflow.state;
+        store.save_workflow(stale, state).await.unwrap();
+        assert_eq!(service.busy_once().await.unwrap(), 1);
+        assert_eq!(
+            workflows
+                .wakterm()
+                .calls()
+                .into_iter()
+                .filter(|call| call.binding.agent_id == "agent-working")
+                .count(),
+            1,
+            "the message was offered again after a minute"
+        );
         drop(service);
         drop(workflows);
         store.shutdown().await.unwrap();
