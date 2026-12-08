@@ -297,6 +297,19 @@ impl TelegramClient {
     }
 }
 
+/// How long a Signal send may take: signal-cli uploads a post's attachments
+/// before it answers, so each megabyte of them adds two seconds to `base`. A
+/// send that runs out of time may still post, and is retried, so too short a
+/// deadline posts large attachments more than once.
+fn signal_deadline(base: Duration, item: &OutboxItem) -> Duration {
+    let bytes = item
+        .attachments
+        .iter()
+        .map(|attachment| attachment.size)
+        .sum::<u64>();
+    base + Duration::from_secs(2 * bytes.div_ceil(1 << 20))
+}
+
 #[derive(Clone)]
 pub struct SignalClient {
     socket: PathBuf,
@@ -325,7 +338,7 @@ impl SignalClient {
         if item.kind != ChannelKind::Signal || item.destination.is_empty() {
             return Err(ChannelDeliveryError::InvalidDestination(item.kind));
         }
-        timeout(self.deadline, self.send_inner(item))
+        timeout(signal_deadline(self.deadline, item), self.send_inner(item))
             .await
             .map_err(|_| ChannelDeliveryError::Timeout(ChannelKind::Signal))?
     }
@@ -871,6 +884,46 @@ fn safe_remote_detail(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signal_send_gets_more_time_for_larger_attachments() {
+        let item = |sizes: &[u64]| OutboxItem {
+            id: crate::domain::EffectId::new(uuid::Uuid::from_u128(1)),
+            route_id: None,
+            sender_harness: None,
+            source_agent: None,
+            kind: ChannelKind::Signal,
+            destination: "group".into(),
+            body: "versions".into(),
+            attachments: sizes
+                .iter()
+                .map(|size| crate::domain::ChannelAttachment {
+                    file_name: "v.png".into(),
+                    media_type: "image/png".into(),
+                    size: *size,
+                    sha256: String::new(),
+                    data_base64: String::new(),
+                })
+                .collect(),
+            actions: Vec::new(),
+            state: crate::domain::OutboxState::Pending,
+            attempts: 0,
+            last_error: None,
+            external_receipt: None,
+            uncertain_attempts: 0,
+            part: None,
+            owner: None,
+            turn_end: None,
+        };
+        let base = Duration::from_secs(10);
+        assert_eq!(signal_deadline(base, &item(&[])), base);
+        // Five images of about 5.6 MB, 28 MB in all, as one post that timed
+        // out three times at 10 seconds.
+        assert_eq!(
+            signal_deadline(base, &item(&[5_599_315; 5])),
+            Duration::from_secs(10 + 2 * 27)
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn official_client_paces_group_messages_and_honors_retry_after() {
