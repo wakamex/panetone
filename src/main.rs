@@ -1120,12 +1120,26 @@ async fn shutdown_signal() {
 
 async fn run_send(args: SendArgs) -> Result<()> {
     let socket = control_socket(args.control.socket)?;
+    let mut sender = args.sender.clone();
     let source_agent = match (args.source_pane_id, &args.source) {
-        _ if args.sender.is_some() => None,
+        _ if sender.is_some() => None,
         (Some(_), _) => None,
-        (None, None) => Some(wakterm_caller().await.context(
-            "cannot identify the calling Wakterm agent; outside Wakterm, pass --as NAME",
-        )?),
+        (None, None) => match wakterm_caller().await {
+            Ok(agent) => Some(agent),
+            // A systemd service outside Wakterm sends one-way under its unit's
+            // name, as if it had passed --as.
+            Err(error) => match service_sender().filter(|_| !args.reply) {
+                Some(name) => {
+                    sender = Some(name);
+                    None
+                }
+                None => {
+                    return Err(error.context(
+                        "cannot identify the calling Wakterm agent; outside Wakterm, pass --as NAME",
+                    ));
+                }
+            },
+        },
         (None, Some(_)) => wakterm_caller().await.ok(),
     };
     let several = args.targets.len() > 1;
@@ -1142,7 +1156,7 @@ async fn run_send(args: SendArgs) -> Result<()> {
             message: args.message.clone(),
             source_pane_id: args.source_pane_id,
             source_agent: source_agent.clone(),
-            sender: args.sender.clone(),
+            sender: sender.clone(),
             return_final: false,
             reply: args.reply,
             queue: args.queue,
@@ -1217,6 +1231,27 @@ async fn run_send(args: SendArgs) -> Result<()> {
         bail!("{rejected} of the sends were rejected or may not be held; retry with the same --id")
     }
     Ok(())
+}
+
+/// The name of the systemd unit this command runs in, when it runs in a
+/// service of its own rather than in a Wakterm pane or a terminal session.
+fn service_sender() -> Option<String> {
+    if ["WAKTERM_PANE", "CODEX_THREAD_ID"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    unit_of_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+/// The service a process's cgroup names as its own, the last path component,
+/// without the `.service` suffix. Wakterm panes sit in a cgroup below the
+/// mux server's service, so they name none.
+fn unit_of_cgroup(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let unit = path.rsplit('/').next()?.strip_suffix(".service")?;
+    (!unit.is_empty() && !unit.starts_with("wakterm")).then(|| unit.to_owned())
 }
 
 /// Asks Wakterm which live agent this command runs for. Wakterm resolves it
@@ -1647,6 +1682,28 @@ fn private_directory_check(path: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_sends_under_its_unit_name_and_a_pane_does_not() {
+        let unit = |path: &str| unit_of_cgroup(&format!("0::{path}\n"));
+        let app = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        assert_eq!(
+            unit(&format!("{app}/p2-window-watch.service")).as_deref(),
+            Some("p2-window-watch")
+        );
+        assert_eq!(
+            unit(&format!("{app}/agent-notify@ci.service")).as_deref(),
+            Some("agent-notify@ci")
+        );
+        // Panes, terminal sessions and Wakterm itself name no sender.
+        assert_eq!(
+            unit(&format!("{app}/wakterm-mux-server.service/wakterm-panes")),
+            None
+        );
+        assert_eq!(unit(&format!("{app}/wakterm-mux-server.service")), None);
+        assert_eq!(unit("/user.slice/user-1000.slice/session-3.scope"), None);
+        assert_eq!(unit_of_cgroup("12:pids:/x.service\n"), None);
+    }
     use panetone::domain::ChannelKind;
 
     fn production_args() -> ProductionArgs {
