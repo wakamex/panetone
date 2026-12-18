@@ -327,6 +327,37 @@ printf '{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"accepted","
 }
 
 #[tokio::test]
+async fn a_refusal_given_before_a_long_prompt_is_read_is_the_outcome() {
+    // Wakterm answers busy and exits without reading the prompt, which is
+    // longer than a pipe holds, so writing the rest of it fails.
+    let (_fake, binary) = fake_cli(
+        r#"
+if [[ "$*" == *"agent capabilities"* ]]; then
+  printf '%s\n' '{"schema":"wakterm.agent-api.v1","api_major":1,"capabilities":["catalog.v1","prompt_admission.v1","return_request_terminal_stream.v1","event_stream.v1"]}'
+  exit 0
+fi
+request_id=""
+for ((i = 1; i <= $#; i++)); do
+  if [[ "${!i}" == "--request-id" ]]; then j=$((i + 1)); request_id=${!j}; fi
+done
+printf '{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"busy","definitive":true,"prompt_written":false,"agent_id":"agent-zola","incarnation_id":"incarnation-zola-7","detail":"the input box holds text the user is typing"}\n' "$request_id"
+"#,
+    );
+    let cli = WaktermCli::new(binary, "/tmp/non-production.sock", Duration::from_secs(2))
+        .with_admission_timing(panetone::wakterm::AdmissionTiming {
+            confirmation: Duration::from_secs(1),
+            retry_delays: Vec::new(),
+            retry_budget: Duration::ZERO,
+        });
+    let prompt = "x".repeat(512 * 1024);
+    let receipt = cli
+        .admit(EffectId::random(), &binding(), &prompt, false, 0)
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, AdmissionStatus::Busy);
+}
+
+#[tokio::test]
 async fn an_unsettled_admission_is_asked_again_with_the_same_request_id() {
     let directory = tempdir().unwrap();
     let calls = directory.path().join("calls.log");

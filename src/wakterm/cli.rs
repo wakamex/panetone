@@ -984,8 +984,17 @@ impl WaktermCli {
         let operation = async {
             if let Some(input) = input {
                 let mut stdin = child.stdin.take().expect("Wakterm stdin was piped");
-                stdin.write_all(input).await?;
-                stdin.shutdown().await?;
+                // The CLI may answer, for example that the target is busy, and
+                // exit before reading all of a long input; its answer, not
+                // the closed pipe, is the outcome.
+                match stdin.write_all(input).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    written => {
+                        written?;
+                        stdin.shutdown().await?;
+                    }
+                }
+                drop(stdin);
             }
             child.wait().await
         };
