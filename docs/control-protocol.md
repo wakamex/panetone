@@ -235,7 +235,7 @@ A successful acknowledgement is:
 
 `mode` says when a busy target reads the message; an idle one starts a turn with it in every mode. `steer` has the running turn read it after its current step, `idle` waits for the turn to end, and `now` stops the running turn, and the command it runs, so the message is read at once. Without `mode`, every message steers.
 
-A message the target took returns `delivery_state: "submitted"` and `submitted: true`, whether it started a turn or joined one, with a `delivery_detail` when it stopped a running turn. A `now` message, and an external sender's `steer` message, does not wait for its posts in the target's channel, so a stalled channel does not hold it up.
+A message the target took returns `delivery_state: "submitted"` and `submitted: true`, whether it started a turn or joined one, with a `delivery_detail` when it stopped a running turn, or when a `now` message was typed but the turn was not seen to stop, so the target may read it only after its current step. A `now` message, and an external sender's `steer` message, does not wait for its posts in the target's channel, so a stalled channel does not hold it up.
 
 Panetone passes the mode to `wakterm agent send` when Wakterm lists `agent_send_modes.v1`. It asks for the capabilities again when Wakterm's binary or socket is replaced, so Wakterm can be upgraded while Panetone runs. With an older Wakterm it admits the message and, when the target is busy, types a `steer` or `now` message into the running turn; `now` stops nothing there.
 

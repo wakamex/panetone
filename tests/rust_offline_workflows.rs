@@ -434,6 +434,33 @@ async fn a_send_that_stops_a_turn_says_so_and_a_blocked_one_waits_with_its_reaso
 }
 
 #[tokio::test]
+async fn a_send_that_could_not_stop_the_turn_says_so() {
+    let directory = tempdir().unwrap();
+    let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();
+    let wakterm = FakeWakterm::new(contract());
+    wakterm.write_indeterminate_prompts();
+    wakterm.script_receipts([AdmissionStatus::Indeterminate; 2]);
+    let service = OfflineService::new(store.clone(), wakterm, RecordingChannels::default());
+    let (source, target) = routes();
+    for (value, mode, not_stopped) in [(150, SendMode::Now, true), (151, SendMode::Steer, false)] {
+        let mut request = command(value, false);
+        request.mode = mode;
+        let ack = service
+            .submit(request, &source, &target, 100)
+            .await
+            .unwrap();
+        assert_eq!(ack.delivery_state, "submitted");
+        assert_eq!(
+            ack.delivery_detail
+                .is_some_and(|detail| detail.contains("was not seen to stop")),
+            not_stopped
+        );
+    }
+    drop(service);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_steering_starts_a_normal_turn_when_the_target_is_idle() {
     let directory = tempdir().unwrap();
     let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();

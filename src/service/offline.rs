@@ -27,6 +27,7 @@ use crate::wakterm::{ContractError, EventRead, FakeWakterm, TerminalResult, Wakt
 const ACCEPTED_DETAIL: &str = "prompt accepted by Wakterm";
 const UNCONFIRMED_DETAIL: &str =
     "prompt written but not confirmed; waiting for the agent to record it";
+const NOT_STOPPED_DETAIL: &str = "The message was typed, but the target's running turn was not seen to stop, so the target may read it only after its current step.";
 const INTERRUPTED_DETAIL: &str = "The target's running turn was stopped for the message.";
 const TAGGED_REPLY_DETAIL: &str = "The target owes you a reply until it sends a message tagged [panetone:reply]; it arrives as a separate cross-agent message, in this turn or a later one. Panetone reminds the target after its turns until then, and panetone cancel REQUEST_ID withdraws the request.";
 const ASYNC_REPLY_DETAIL: &str = "This command does not wait for completion. Panetone mirrors the final to the source route's channel when it arrives and delivers the agent callback when the source agent is idle.";
@@ -37,7 +38,7 @@ pub struct ServiceAck {
     pub delivery_state: String,
     pub submitted: bool,
     /// Why a `queued` message waits, so `submitted: false` is not read as a
-    /// failure, or that a submitted one stopped a running turn.
+    /// failure, or whether a submitted `now` message stopped the running turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_detail: Option<String>,
     pub reply_pending: bool,
@@ -60,7 +61,13 @@ impl ServiceAck {
 
     fn submitted(record: &StoredWorkflow) -> Self {
         Self {
-            delivery_detail: stopped_a_turn(record).then(|| INTERRUPTED_DETAIL.into()),
+            delivery_detail: if stopped_a_turn(record) {
+                Some(INTERRUPTED_DETAIL.into())
+            } else if record.command.mode == SendMode::Now && record.proof.is_some() {
+                Some(NOT_STOPPED_DETAIL.into())
+            } else {
+                None
+            },
             ..Self::new("submitted", true, &record.command)
         }
     }
@@ -1045,7 +1052,7 @@ impl OfflineService {
         now_ms: i64,
     ) -> Result<ServiceAck, ServiceError> {
         let detail = if record.proof.is_some() {
-            UNCONFIRMED_DETAIL
+            ack.delivery_detail.as_deref().unwrap_or(UNCONFIRMED_DETAIL)
         } else if stopped_a_turn(&record) {
             INTERRUPTED_DETAIL
         } else {
