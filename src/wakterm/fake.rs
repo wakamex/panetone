@@ -43,6 +43,8 @@ pub struct FakeWakterm {
     /// An indeterminate admission reports its prompt as written, as when the
     /// agent starts just after Wakterm stops watching.
     indeterminate_written: std::sync::atomic::AtomicBool,
+    /// Agents whose admissions wait, as when Wakterm is slow to confirm one.
+    held: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl FakeWakterm {
@@ -54,6 +56,29 @@ impl FakeWakterm {
             steering_calls: Mutex::new(Vec::new()),
             steering_unacknowledged: std::sync::atomic::AtomicBool::new(false),
             indeterminate_written: std::sync::atomic::AtomicBool::new(false),
+            held: Mutex::default(),
+        }
+    }
+
+    pub fn hold(&self, agent_id: &str) {
+        let mut held = self.held.lock().expect("fake hold lock is healthy");
+        held.insert(agent_id.to_owned());
+    }
+
+    pub fn release(&self, agent_id: &str) {
+        let mut held = self.held.lock().expect("fake hold lock is healthy");
+        held.remove(agent_id);
+    }
+
+    pub async fn wait_while_held(&self, agent_id: &str) {
+        let is_held = || {
+            self.held
+                .lock()
+                .expect("fake hold lock is healthy")
+                .contains(agent_id)
+        };
+        while is_held() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 

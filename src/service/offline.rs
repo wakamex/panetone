@@ -338,7 +338,10 @@ impl WaktermBackend {
         timeout_ms: u64,
     ) -> Result<crate::domain::AdmissionReceipt, ServiceError> {
         match self {
-            Self::Fake(wakterm) => Ok(wakterm.admit(request_id, binding, prompt, return_final)),
+            Self::Fake(wakterm) => {
+                wakterm.wait_while_held(&binding.agent_id).await;
+                Ok(wakterm.admit(request_id, binding, prompt, return_final))
+            }
             Self::Real(wakterm) => wakterm
                 .admit(request_id, binding, &prompt, return_final, timeout_ms)
                 .await
