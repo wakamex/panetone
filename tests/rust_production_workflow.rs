@@ -939,6 +939,64 @@ async fn cli_steer_queues_when_the_target_cannot_take_input() {
 }
 
 #[tokio::test]
+async fn an_urgent_external_send_enters_the_active_turn() {
+    let directory = tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database = directory.path().join("state.sqlite3");
+    let store = StoreHandle::open(&database).unwrap();
+    store
+        .save_route(unavailable_route(32, "target", 302), 1)
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    let telegram = HttpCapture::start();
+    let (wakterm, _, steered_prompt) = write_busy_steering_wakterm_fake(directory.path());
+    let daemon = Daemon::start(directory.path(), &database, &wakterm, &telegram.base);
+    let send = |extra: &[&str], message: &str| {
+        let mut args = vec!["send", "--as", "ghost-alarm", "--to", "target"];
+        args.extend(extra);
+        args.push(message);
+        let sent = cli(&daemon.socket, &args);
+        assert!(
+            sent.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sent.stdout)
+        );
+        let ack: Value = serde_json::from_slice(&sent.stdout).unwrap();
+        ack["result"]["delivery_state"].as_str().unwrap().to_owned()
+    };
+    let steered =
+        |text: &str| fs::read_to_string(&steered_prompt).is_ok_and(|prompt| prompt.contains(text));
+
+    assert_eq!(send(&[], "fuel is low"), "queued");
+    assert!(!steered_prompt.exists());
+    assert_eq!(send(&["--urgent"], "under attack"), "steered");
+    assert!(steered("under attack") && steered("From: ghost-alarm (external)"));
+
+    // While a dialog or a draft holds the keyboard it waits, and it still
+    // enters the turn soon after, ahead of the notice.
+    let blocked = directory.path().join("blocked");
+    fs::write(&blocked, b"").unwrap();
+    assert_eq!(send(&["--urgent"], "ship lost"), "queued");
+    fs::remove_file(&blocked).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !steered("ship lost") {
+        assert!(std::time::Instant::now() < deadline, "never retried");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The posts it did not wait for still reach the target's topic.
+    while !telegram
+        .sent_messages()
+        .iter()
+        .any(|sent| sent.to_string().contains("[steered] ghost-alarm -> target"))
+    {
+        assert!(std::time::Instant::now() < deadline, "never posted");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    daemon.stop();
+}
+
+#[tokio::test]
 async fn a_sender_outside_wakterm_sends_one_way_under_its_own_name() {
     let directory = tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();

@@ -863,7 +863,7 @@ impl ProductionService {
         }
         let now = now_ms();
         let mut idle = Vec::new();
-        for (route, binding, queued) in waiting {
+        for (route, binding, mut queued) in waiting {
             if serving.contains(&binding.agent_id) {
                 continue;
             }
@@ -878,7 +878,17 @@ impl ProductionService {
                     .max()
                     .is_some_and(|last| now - last < BUSY_REPROBE_MS)
             {
-                continue;
+                // A message meant for the active turn waits only because a
+                // dialog or a draft held the keyboard, so it is tried again
+                // soon, on its own.
+                queued.retain(|workflow| workflow.command.steer);
+                queued.truncate(1);
+                if queued
+                    .first()
+                    .is_none_or(|workflow| now - workflow.updated_at_ms < STEER_RETRY_MS)
+                {
+                    continue;
+                }
             }
             let agent_id = binding.agent_id.clone();
             idle.push((route.with_agent(binding), agent_id, queued));
@@ -4345,6 +4355,10 @@ fn needs_routes(event: &crate::wakterm::EventRecord) -> bool {
 /// How long a queued message waits between offers to an agent Wakterm's
 /// agent list shows in a turn, in case the list is wrong.
 const BUSY_REPROBE_MS: i64 = 60_000;
+
+/// How long a message that could not be typed into a turn waits before it is
+/// tried again.
+const STEER_RETRY_MS: i64 = 5_000;
 
 /// The messages queued for one idle agent, oldest first, with its live route
 /// and agent ID.

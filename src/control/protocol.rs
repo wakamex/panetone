@@ -92,6 +92,10 @@ pub struct SendParams {
     /// turn.
     #[serde(default)]
     pub queue: bool,
+    /// Deliver an external sender's message into a busy target's active turn,
+    /// as an agent's message is, instead of waiting for an idle target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     #[serde(default)]
     pub timeout_ms: u64,
 }
@@ -161,9 +165,9 @@ impl SendParams {
             // name, and Wakterm's turn correlation is no longer requested.
             return_final: false,
             reply: self.reply || self.return_final,
-            // An outside sender reads the answer from the turn its message
-            // starts, so its message waits for an idle target.
-            steer: !self.queue && self.sender.is_none(),
+            // An outside sender's messages are mostly notices, so they wait
+            // for an idle target unless it marks one urgent.
+            steer: !self.queue && (self.sender.is_none() || self.urgent),
             timeout_ms: self.timeout_ms,
         }
     }

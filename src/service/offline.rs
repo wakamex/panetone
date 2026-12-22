@@ -125,11 +125,13 @@ const FULL_NOTICES: usize = 10;
 
 /// The prompt that carries several queued messages, oldest first. When many
 /// notices from outside senders waited, such as job results during a long
-/// turn, all but the newest are one line each. Messages from other agents and
-/// messages that ask for a reply are always whole.
+/// turn, all but the newest are one line each. Messages from other agents,
+/// urgent ones and ones that ask for a reply are always whole.
 fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
     let is_notice = |record: &StoredWorkflow| {
-        record.workflow.observed_source.harness == "external" && !record.command.reply
+        record.workflow.observed_source.harness == "external"
+            && !record.command.reply
+            && !record.command.steer
     };
     let notices = records.iter().filter(|record| is_notice(record)).count();
     let mut to_shorten = notices.saturating_sub(FULL_NOTICES);
@@ -169,6 +171,13 @@ fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
         lines.len(),
         lines.join("\n")
     )
+}
+
+/// Whether an outside sender marked a send urgent. Its posts in the target's
+/// channel are left to the outbox worker, since a stalled channel must not
+/// hold up the message.
+fn is_urgent(record: &StoredWorkflow) -> bool {
+    record.command.steer && record.workflow.observed_source.harness == "external"
 }
 
 /// A post to a target's channel about the delivery of one or more sends.
@@ -661,7 +670,11 @@ impl OfflineService {
             owner: None,
             turn_end: None,
         };
-        if let Err(error) = self
+        if is_urgent(&record) {
+            self.store
+                .enqueue_outbox(Some(record.command.id), audit, now_ms)
+                .await?;
+        } else if let Err(error) = self
             .deliver_channel_effect(
                 record.command.id,
                 audit,
@@ -796,7 +809,8 @@ impl OfflineService {
                         Err(ServiceError::AdmissionFailed(WorkflowState::Indeterminate)),
                     ));
                 }
-                self.post_status(post, target_channel, now_ms).await?;
+                self.post_status(post, target_channel, false, now_ms)
+                    .await?;
                 return Ok(outcomes);
             }
         };
@@ -869,7 +883,8 @@ impl OfflineService {
         }
         // Posted once every record is saved, so a slow channel holds up none.
         if let Some(post) = post {
-            self.post_status(post, target_channel, now_ms).await?;
+            self.post_status(post, target_channel, false, now_ms)
+                .await?;
         }
         Ok(outcomes)
     }
@@ -1255,7 +1270,8 @@ impl OfflineService {
                 request_status_header(purpose, &record.command)
             ),
         };
-        self.post_status(post, (kind, destination), now_ms).await
+        self.post_status(post, (kind, destination), is_urgent(record), now_ms)
+            .await
     }
 
     /// Posts about a delivery. A channel that refuses the post does not undo
@@ -1264,6 +1280,7 @@ impl OfflineService {
         &self,
         post: StatusPost,
         (kind, destination): (ChannelKind, String),
+        leave_to_worker: bool,
         now_ms: i64,
     ) -> Result<(), ServiceError> {
         let item = OutboxItem {
@@ -1285,6 +1302,12 @@ impl OfflineService {
             owner: None,
             turn_end: None,
         };
+        if leave_to_worker {
+            self.store
+                .enqueue_outbox(Some(post.workflow_id), item, now_ms)
+                .await?;
+            return Ok(());
+        }
         match self
             .deliver_channel_effect(post.workflow_id, item, now_ms, None, true)
             .await

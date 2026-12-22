@@ -159,6 +159,12 @@ struct SendArgs {
         help = "Wait for a busy target to become idle instead of delivering into its active turn"
     )]
     queue: bool,
+    #[arg(
+        long,
+        conflicts_with = "queue",
+        help = "Deliver into a busy target's active turn at once although the sender is outside Wakterm (--as), whose messages otherwise wait for the turn to end; an agent's messages already do this"
+    )]
+    urgent: bool,
     /// Accepted for older callers; delivering into an active turn is the default.
     #[arg(long, hide = true, conflicts_with = "queue")]
     steer: bool,
@@ -1171,6 +1177,7 @@ async fn run_send(args: SendArgs) -> Result<()> {
             return_final: false,
             reply: args.reply,
             queue: args.queue,
+            urgent: args.urgent,
             timeout_ms: 0,
         };
         let socket = &socket;
