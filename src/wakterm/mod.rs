@@ -5,7 +5,7 @@ pub mod form;
 
 pub use cli::{
     AdmissionTiming, AgentApiCapabilities, AgentProblem, AgentProblemKind, ApprovalResolution,
-    LiveRoute, LiveRouteSnapshot, ReturnTerminal, SteeringReceipt, WaktermCli, WaktermCliError,
+    LiveRoute, LiveRouteSnapshot, ReturnTerminal, WaktermCli, WaktermCliError,
 };
 pub use contract::{
     AgentCatalog, ApprovalChoice, ApprovalQuestion, ApprovalRequest, CatalogAgent, ContractError,

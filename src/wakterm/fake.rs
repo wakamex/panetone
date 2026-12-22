@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AdmissionReceipt, AdmissionStatus, AgentBinding, EffectId, SendCommand, WorkflowId,
+    AdmissionReceipt, AdmissionStatus, AgentBinding, EffectId, SendCommand, SendMode, WorkflowId,
     strip_invisible,
 };
 
@@ -111,20 +111,40 @@ impl FakeWakterm {
             .extend(receipts);
     }
 
-    pub fn admit(
+    /// Answers as a busy agent does when `Busy` is scripted: a message for
+    /// its running turn is taken into it, and any other is refused.
+    pub fn send(
         &self,
         request_id: EffectId,
         binding: &AgentBinding,
         prompt: String,
+        mode: SendMode,
         return_final: bool,
     ) -> AdmissionReceipt {
-        let status = self
+        let mut status = self
             .receipts
             .lock()
             .expect("fake receipt lock is healthy")
             .pop_front()
             .unwrap_or(AdmissionStatus::Accepted);
-        if !matches!(status, AdmissionStatus::Busy) {
+        let joins_turn = status == AdmissionStatus::Busy && mode != SendMode::Idle;
+        if joins_turn {
+            let steering_unacknowledged = self
+                .steering_unacknowledged
+                .load(std::sync::atomic::Ordering::SeqCst);
+            status = if steering_unacknowledged {
+                AdmissionStatus::Indeterminate
+            } else {
+                AdmissionStatus::Accepted
+            };
+            self.steering_calls
+                .lock()
+                .expect("fake steering lock is healthy")
+                .push(SteeringCall {
+                    binding: binding.clone(),
+                    prompt,
+                });
+        } else if !matches!(status, AdmissionStatus::Busy | AdmissionStatus::Blocked) {
             self.calls
                 .lock()
                 .expect("fake call lock is healthy")
@@ -141,15 +161,17 @@ impl FakeWakterm {
             definitive: status != AdmissionStatus::Indeterminate,
             prompt_written: match status {
                 AdmissionStatus::Accepted => Some(true),
-                AdmissionStatus::Indeterminate => self
-                    .indeterminate_written
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    .then_some(true),
+                AdmissionStatus::Indeterminate => (joins_turn
+                    || self
+                        .indeterminate_written
+                        .load(std::sync::atomic::Ordering::SeqCst))
+                .then_some(true),
                 _ => Some(false),
             },
             agent_id: Some(binding.agent_id.clone()),
             incarnation_id: Some(binding.incarnation_id.clone()),
             detail: (status != AdmissionStatus::Accepted).then(|| format!("fake {status:?}")),
+            interrupted: joins_turn && mode == SendMode::Now,
         }
     }
 
@@ -158,19 +180,6 @@ impl FakeWakterm {
             .lock()
             .expect("fake call lock is healthy")
             .clone()
-    }
-
-    pub fn steer(&self, binding: &AgentBinding, prompt: String) -> bool {
-        self.steering_calls
-            .lock()
-            .expect("fake steering lock is healthy")
-            .push(SteeringCall {
-                binding: binding.clone(),
-                prompt,
-            });
-        !self
-            .steering_unacknowledged
-            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn steering_calls(&self) -> Vec<SteeringCall> {

@@ -1,7 +1,7 @@
 use panetone::channels::RecordingChannels;
 use panetone::domain::{
     AdmissionStatus, AgentBinding, ChannelKind, EffectId, OutboxItem, OutboxState, SendCommand,
-    WorkflowId,
+    SendMode, WorkflowId,
 };
 use panetone::wakterm::{
     ContractError, EventRead, FakeWakterm, ProfileKind, WaktermContract, join_catalog_binding,
@@ -124,10 +124,10 @@ fn fake_wakterm_uses_exact_identity_stable_ids_and_labeled_envelopes() {
     };
     let workflow_id = WorkflowId::new(Uuid::from_u128(1));
     let effect_id = EffectId::target_admission(workflow_id);
-    let busy = fake.admit(effect_id, &binding, "prompt".into(), false);
+    let busy = fake.send(effect_id, &binding, "prompt".into(), SendMode::Idle, false);
     assert_eq!(busy.status, AdmissionStatus::Busy);
     assert_eq!(busy.prompt_written, Some(false));
-    let accepted = fake.admit(effect_id, &binding, "prompt".into(), false);
+    let accepted = fake.send(effect_id, &binding, "prompt".into(), SendMode::Idle, false);
     assert_eq!(accepted.status, AdmissionStatus::Accepted);
     assert_eq!(fake.calls().len(), 1);
     assert_eq!(fake.calls()[0].binding.agent_id, "agent-zola");
@@ -140,7 +140,7 @@ fn fake_wakterm_uses_exact_identity_stable_ids_and_labeled_envelopes() {
             target: "wakterm".into(),
             message: "review this".into(),
             return_final: true,
-            steer: false,
+            mode: SendMode::Idle,
             reply: false,
             timeout_ms: 0,
         },

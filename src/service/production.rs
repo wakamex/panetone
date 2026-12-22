@@ -19,8 +19,8 @@ use crate::control::{
 };
 use crate::domain::{
     AdmissionStatus, AgentBinding, ChannelBinding, ChannelKind, EffectId, OutboxAction, OutboxItem,
-    OutboxState, Route, RouteId, SIGNAL_DIRECT_PREFIX, SendCommand, WorkflowId, WorkflowState,
-    signal_group_account,
+    OutboxState, Route, RouteId, SIGNAL_DIRECT_PREFIX, SendCommand, SendMode, WorkflowId,
+    WorkflowState, signal_group_account,
 };
 use crate::store::{
     DeliveryProof, EventCursorGap, InboxItem, ROOM_MARKER, ROOM_NAMES_KEY, ReplyDebt, ReplyMessage,
@@ -818,7 +818,7 @@ impl ProductionService {
         }
     }
 
-    /// Settles steered sends, then lists the queued messages of each agent
+    /// Settles unconfirmed sends, then lists the queued messages of each agent
     /// that can take them now, leaving out agents being served already.
     async fn queued_for_idle(
         &self,
@@ -826,7 +826,7 @@ impl ProductionService {
     ) -> Result<(usize, Vec<QueuedForAgent>), String> {
         let settled = self
             .workflows
-            .settle_steered_sends(now_ms())
+            .settle_unconfirmed_sends(now_ms())
             .await
             .map_err(error_string)?;
         let workflows = self.store.awaiting_target().await.map_err(error_string)?;
@@ -881,7 +881,7 @@ impl ProductionService {
                 // A message meant for the active turn waits only because a
                 // dialog or a draft held the keyboard, so it is tried again
                 // soon, on its own.
-                queued.retain(|workflow| workflow.command.steer);
+                queued.retain(|workflow| workflow.command.mode != SendMode::Idle);
                 queued.truncate(1);
                 if queued
                     .first()
@@ -1020,7 +1020,7 @@ impl ProductionService {
                 crate::service::offline::request_summary(&queued.command.message)
             ),
             return_final: false,
-            steer: true,
+            mode: SendMode::Steer,
             reply: false,
             timeout_ms: 0,
         };
@@ -1374,24 +1374,20 @@ impl ProductionService {
                     .await
                     .map_err(error_string)?;
             }
-            let state = match self.wakterm.admit(id, &binding, &text, false, 0).await {
+            // A member's turn is its own route's, so a room message waits for it.
+            let mode = if member {
+                SendMode::Idle
+            } else {
+                SendMode::Steer
+            };
+            let state = match self.wakterm.send(id, &binding, &text, mode, None).await {
                 Err(error) => {
                     tracing::warn!(error = %error, agent = %binding.agent_id, "room message was not delivered");
                     "indeterminate"
                 }
                 Ok(receipt) => match receipt.status {
                     AdmissionStatus::Accepted => "delivered",
-                    // A member that started a turn since the snapshot waits too.
-                    AdmissionStatus::Busy if member => continue,
-                    AdmissionStatus::Busy => match self.wakterm.steer(&binding, &text).await {
-                        Ok(_) => "delivered",
-                        // Nothing was written; the next pass offers it again.
-                        Err(WaktermCliError::TargetBlocked(_)) => continue,
-                        Err(error) => {
-                            tracing::warn!(error = %error, agent = %binding.agent_id, "room message was not steered");
-                            "indeterminate"
-                        }
-                    },
+                    // Nothing was written; the next pass offers it again.
                     _ if receipt.definitive && receipt.prompt_written != Some(true) => continue,
                     _ => "indeterminate",
                 },
@@ -1674,7 +1670,7 @@ impl ProductionService {
             target: debt.source.clone(),
             message: reply_text(message, reply.iter().map(|(_, debt)| debt)),
             return_final: false,
-            steer: true,
+            mode: SendMode::Steer,
             reply: false,
             timeout_ms: 0,
         };
@@ -1689,7 +1685,7 @@ impl ProductionService {
             .await;
         let state = match outcome {
             Ok(_) => "sent",
-            Err(ServiceError::RouteUnavailable(_) | ServiceError::TargetBlocked(_)) => {
+            Err(ServiceError::RouteUnavailable(_)) => {
                 return Ok(false);
             }
             // The channel post that must precede the prompt failed, so the
@@ -1786,7 +1782,7 @@ impl ProductionService {
         ));
         let receipt = self
             .wakterm
-            .admit(id, &binding, &body, false, 0)
+            .send(id, &binding, &body, SendMode::Idle, None)
             .await
             .map_err(error_string)?;
         // Nothing was written to a busy agent; its current turn's end is
@@ -1951,9 +1947,18 @@ impl ProductionService {
                 .save_inbox(item.clone(), "pending", None)
                 .await
                 .map_err(error_string)?;
+            // A direct message is never written into a turn another
+            // conversation started, nor a group or Telegram message into a
+            // turn a direct message started: the agent's reply would go to
+            // the wrong audience. It waits and starts its own turn.
+            let mode = if self.crosses_direct_boundary(route, &item).await? {
+                SendMode::Idle
+            } else {
+                SendMode::Steer
+            };
             let receipt = match self
                 .wakterm
-                .admit(item.admission_id(), &binding, &item.body, false, 0)
+                .send(item.admission_id(), &binding, &item.body, mode, None)
                 .await
             {
                 Ok(receipt) => receipt,
@@ -1970,74 +1975,30 @@ impl ProductionService {
                 .validate(item.admission_id(), &binding)
                 .map_err(error_string)?;
             item.receipt = Some(receipt.clone());
-            let mut saved_as = "admission_prepared";
             item.state = match receipt.status {
                 AdmissionStatus::Accepted => "delivered",
-                // A direct message is never written into a turn another
-                // conversation started, nor a group or Telegram message into
-                // a turn a direct message started: the agent's reply would
-                // go to the wrong audience. It waits and starts its own turn.
-                AdmissionStatus::Busy if self.crosses_direct_boundary(route, &item).await? => {
+                // Nothing was written; a later pass offers it again.
+                AdmissionStatus::Busy | AdmissionStatus::Blocked => {
                     item.state = "pending".into();
                     item.receipt = None;
-                    self.store
-                        .save_inbox(item, "admission_prepared", None)
-                        .await
-                        .map_err(error_string)?;
-                    continue;
-                }
-                AdmissionStatus::Busy => {
-                    // Typing into the busy turn may happen at most once, so a
-                    // restart from here waits for proof instead of retrying.
-                    item.state = "steering".into();
                     self.store
                         .save_inbox(item.clone(), "admission_prepared", None)
                         .await
                         .map_err(error_string)?;
-                    saved_as = "steering";
-                    let steering = match self.wakterm.steer(&binding, &item.body).await {
-                        Ok(steering) => steering,
-                        // Nothing was written; a later pass retries.
-                        Err(WaktermCliError::TargetBlocked(detail)) => {
-                            item.state = "pending".into();
-                            item.receipt = None;
-                            self.store
-                                .save_inbox(item.clone(), saved_as, None)
-                                .await
-                                .map_err(error_string)?;
-                            // The message is pending again before the notice,
-                            // so a failed notice cannot strand it.
-                            if now_ms() - item.created_at_ms >= INBOX_WAITING_NOTICE_MS
-                                && let Err(error) = self.notify_waiting(&item, route, &binding, &detail).await
-                            {
-                                tracing::warn!(error = %error, "waiting notice was not posted");
-                            }
-                            continue;
+                    // A message for the running turn waits only when something
+                    // is in its way, which its sender hears once it is
+                    // pending again, so a failed notice cannot strand it.
+                    if (mode == SendMode::Steer || receipt.status == AdmissionStatus::Blocked)
+                        && now_ms() - item.created_at_ms >= INBOX_WAITING_NOTICE_MS
+                    {
+                        let detail = receipt.detail.as_deref().unwrap_or("it is busy");
+                        if let Err(error) =
+                            self.notify_waiting(&item, route, &binding, detail).await
+                        {
+                            tracing::warn!(error = %error, "waiting notice was not posted");
                         }
-                        Err(error) => {
-                            await_proof(&mut item, &error.to_string());
-                            self.store
-                                .save_inbox(item, saved_as, None)
-                                .await
-                                .map_err(error_string)?;
-                            return Err(error.to_string());
-                        }
-                    };
-                    item.steering_acknowledged = Some(steering.acknowledged());
-                    if steering.acknowledged() {
-                        "delivered"
-                    } else {
-                        tracing::warn!(
-                            agent_id = %binding.agent_id,
-                            pane_id = ?binding.pane_id,
-                            "Wakterm submitted channel steering without observer acknowledgement"
-                        );
-                        await_proof(
-                            &mut item,
-                            "the message was typed into the busy agent's turn, but the agent did not acknowledge it",
-                        );
-                        "awaiting_proof"
                     }
+                    continue;
                 }
                 AdmissionStatus::Indeterminate => {
                     let detail = receipt
@@ -2058,7 +2019,7 @@ impl ProductionService {
             .into();
             let preference = (item.state == "delivered").then_some((route.id, item.channel));
             self.store
-                .save_inbox(item, saved_as, preference)
+                .save_inbox(item, "admission_prepared", preference)
                 .await
                 .map_err(error_string)?;
         }
@@ -3595,7 +3556,6 @@ impl ProductionService {
             state: "pending".into(),
             created_at_ms: now_ms(),
             receipt: None,
-            steering_acknowledged: None,
             proof: None,
             transcribed: false,
             admission_round: 0,
@@ -5914,7 +5874,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: 2,
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,
@@ -6039,7 +5998,7 @@ fi
             target: target.title.clone(),
             message: "do the work".into(),
             return_final: true,
-            steer: false,
+            mode: SendMode::Idle,
             reply: false,
             timeout_ms: 0,
         };
@@ -6923,7 +6882,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: now_ms(),
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,
@@ -8259,7 +8217,7 @@ fi
             target: target.title.clone(),
             message: format!("request {id}"),
             return_final: false,
-            steer: false,
+            mode: SendMode::Idle,
             reply: false,
             timeout_ms: 0,
         };
@@ -8541,7 +8499,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: 1,
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,
@@ -8631,7 +8588,6 @@ fi
             state: "pending".into(),
             created_at_ms: now_ms() - age_ms,
             receipt: None,
-            steering_acknowledged: None,
             proof: None,
             transcribed: false,
             admission_round: 0,
@@ -8738,7 +8694,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: 1,
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,
@@ -8869,7 +8824,6 @@ fi
             state: "pending".into(),
             created_at_ms: 1,
             receipt: None,
-            steering_acknowledged: None,
             proof: None,
             transcribed: false,
             admission_round: 0,
@@ -9012,7 +8966,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: now_ms(),
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,
@@ -9054,7 +9007,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: now_ms() - INBOX_WAITING_NOTICE_MS,
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,
@@ -9136,7 +9088,6 @@ fi
             state: "pending".into(),
             created_at_ms: now_ms() - INBOX_WAITING_NOTICE_MS,
             receipt: None,
-            steering_acknowledged: None,
             proof: None,
             transcribed: false,
             admission_round: 0,
@@ -9276,7 +9227,6 @@ fi
                 state: "pending".into(),
                 created_at_ms: 2,
                 receipt: None,
-                steering_acknowledged: None,
                 proof: None,
                 transcribed: false,
                 admission_round: 0,

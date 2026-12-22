@@ -14,6 +14,7 @@ use panetone::control::{
     OutputDispositionParams, RouteEnsureParams, RouteInspectParams, SayParams, SendParams,
     SourceAgent, request,
 };
+use panetone::domain::SendMode;
 use panetone::service::{
     ApprovalTapError, FormUpdate, InboundIngestor, ProductionService, SignalReceiver,
 };
@@ -156,6 +157,13 @@ struct SendArgs {
     reply: bool,
     #[arg(
         long,
+        value_enum,
+        conflicts_with_all = ["queue", "urgent"],
+        help = "When a busy target reads the message: steer, after its current step; idle, once its turn ends; now, at once, by stopping its running turn and the command it runs. An idle target starts a turn with it in every mode (default: steer for an agent, idle for --as)"
+    )]
+    mode: Option<ModeArg>,
+    #[arg(
+        long,
         help = "Wait for a busy target to become idle instead of delivering into its active turn"
     )]
     queue: bool,
@@ -168,6 +176,23 @@ struct SendArgs {
     #[command(flatten)]
     control: ControlSocketArgs,
     message: String,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ModeArg {
+    Steer,
+    Idle,
+    Now,
+}
+
+impl From<ModeArg> for SendMode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::Steer => Self::Steer,
+            ModeArg::Idle => Self::Idle,
+            ModeArg::Now => Self::Now,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1173,6 +1198,7 @@ async fn run_send(args: SendArgs) -> Result<()> {
             sender: sender.clone(),
             return_final: false,
             reply: args.reply,
+            mode: args.mode.map(SendMode::from),
             queue: args.queue,
             urgent: args.urgent,
             timeout_ms: 0,

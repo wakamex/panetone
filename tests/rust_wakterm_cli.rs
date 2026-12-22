@@ -1,8 +1,9 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use panetone::domain::{AdmissionStatus, AgentBinding, EffectId};
+use panetone::domain::{AdmissionStatus, AgentBinding, EffectId, SendMode};
 use panetone::wakterm::{EventRead, WaktermCli, WaktermCliError};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -172,15 +173,18 @@ fi
     let request_id =
         EffectId::new(Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap());
     let receipt = cli
-        .admit(request_id, &resolved, "exact prompt bytes", true, 9_000)
+        .send(
+            request_id,
+            &resolved,
+            "exact prompt bytes",
+            SendMode::Idle,
+            Some(9_000),
+        )
         .await
         .unwrap();
     assert_eq!(receipt.status, AdmissionStatus::Accepted);
     assert_eq!(receipt.request_id, request_id);
     assert_eq!(receipt.prompt_written, Some(true));
-
-    let steering = cli.steer(&resolved, "steer this turn").await.unwrap();
-    assert!(steering.acknowledged());
 
     let approval = cli
         .resolve_approval(
@@ -198,6 +202,156 @@ fi
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].terminal_event_sequence, 41);
     assert_eq!(events[0].final_message.as_deref(), Some("done"));
+}
+
+/// A Wakterm that logs each send and answers it from `status MODE`, with or
+/// without send modes. Without them it takes no `--mode`, and a message for a
+/// running turn is a second command that names no request.
+fn sending_wakterm(directory: &Path, modes: bool) -> PathBuf {
+    let path = directory.join("wakterm");
+    let script = r#"#!/bin/bash
+operation="$*"
+if [[ "$operation" == *"agent capabilities"* ]]; then
+  echo '{"schema":"wakterm.agent-api.v1","api_major":1,"capabilities":["catalog.v1","prompt_admission.v1","return_request_terminal_stream.v1"EXTRA]}'
+  exit 0
+fi
+cat >/dev/null
+request_id="" mode="" verb=""
+for ((i = 1; i <= $#; i++)); do
+  j=$((i + 1))
+  case "${!i}" in
+    --request-id) request_id=${!j} ;;
+    --mode) mode=${!j} ;;
+    admit|send) verb=${!i} ;;
+  esac
+done
+echo "$verb${mode:+ $mode}" >> DIR/calls
+if [[ -z "EXTRA" && $verb == send ]]; then
+  if [[ $request_id ]]; then echo "error: unexpected argument" >&2; exit 2; fi
+  acknowledged=$(cat DIR/acknowledged)
+  if [[ $acknowledged == refused ]]; then
+    echo '{"agent_id":"agent-zola","pane_id":9,"submitted":false,"acknowledgement":{"acknowledged":false},"refusal":{"reason":"input_blocked","detail":"a dialog is open"}}'
+  else
+    echo '{"agent_id":"agent-zola","pane_id":9,"submitted":true,"acknowledgement":{"acknowledged":'"$acknowledged"'}}'
+  fi
+  exit 0
+fi
+if [[ -n "EXTRA" && $verb == admit ]]; then echo "error: unrecognized subcommand" >&2; exit 2; fi
+status=$(cat "DIR/${mode:-admit}")
+written=false
+if [[ $status == accepted ]]; then written=true; fi
+interrupted=false
+if [[ $mode == now ]]; then interrupted=true; fi
+printf '{"schema":"wakterm.agent-api.v1","request_id":"%s","mode":"%s","status":"%s","definitive":true,"prompt_written":%s,"agent_id":"agent-zola","incarnation_id":"incarnation-zola-7","interrupted":%s,"detail":"wakterm says %s"}\n' "$request_id" "${mode:-idle}" "$status" "$written" "$interrupted" "$status"
+"#
+    .replace("EXTRA", if modes { r#","agent_send_modes.v1""# } else { "" })
+    .replace("DIR", &directory.display().to_string());
+    // Replaced whole, as an upgrade replaces Wakterm's binary.
+    let next = directory.join("wakterm.next");
+    fs::write(&next, script).unwrap();
+    panetone::test_support::seal_executable(&next);
+    fs::rename(&next, &path).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_send_uses_wakterms_modes_and_waits_where_a_harness_lacks_one() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let binary = sending_wakterm(path, true);
+    let cli = WaktermCli::new(binary, path.join("sock"), Duration::from_secs(2));
+    let answers = |answers: &[(&str, &str)]| {
+        let _ = fs::remove_file(path.join("calls"));
+        for (mode, status) in answers {
+            fs::write(path.join(mode), status).unwrap();
+        }
+    };
+    let calls = || fs::read_to_string(path.join("calls")).unwrap();
+    let send = |mode| {
+        let cli = cli.clone();
+        async move {
+            cli.send(EffectId::random(), &binding(), "hello", mode, None)
+                .await
+                .unwrap()
+        }
+    };
+
+    answers(&[("steer", "accepted")]);
+    assert_eq!(
+        send(SendMode::Steer).await.status,
+        AdmissionStatus::Accepted
+    );
+    assert_eq!(calls(), "send steer\n");
+
+    answers(&[("now", "accepted")]);
+    assert!(send(SendMode::Now).await.interrupted);
+    assert_eq!(calls(), "send now\n");
+
+    answers(&[("steer", "blocked")]);
+    let blocked = send(SendMode::Steer).await;
+    assert_eq!(blocked.status, AdmissionStatus::Blocked);
+    assert_eq!(blocked.detail.as_deref(), Some("wakterm says blocked"));
+    assert_eq!(calls(), "send steer\n");
+
+    // A harness that cannot read a message during a turn is offered it for
+    // when the turn ends, and the receipt says why it waits.
+    answers(&[("steer", "unsupported"), ("idle", "busy")]);
+    let waiting = send(SendMode::Steer).await;
+    assert_eq!(waiting.status, AdmissionStatus::Busy);
+    assert_eq!(
+        waiting.detail.as_deref(),
+        Some("codex cannot read a message during a turn")
+    );
+    assert_eq!(calls(), "send steer\nsend idle\n");
+
+    // One Wakterm cannot send to at all stays refused.
+    answers(&[("steer", "unsupported"), ("idle", "unsupported")]);
+    let refused = send(SendMode::Steer).await;
+    assert_eq!(refused.status, AdmissionStatus::Unsupported);
+}
+
+#[tokio::test]
+async fn a_wakterm_upgraded_while_panetone_runs_is_sent_to_with_modes() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let binary = sending_wakterm(path, false);
+    let cli = WaktermCli::new(binary, path.join("sock"), Duration::from_secs(2));
+    let send = |mode| {
+        let cli = cli.clone();
+        async move {
+            let _ = fs::remove_file(path.join("calls"));
+            let receipt = cli
+                .send(EffectId::random(), &binding(), "hello", mode, None)
+                .await
+                .unwrap();
+            let calls = fs::read_to_string(path.join("calls")).unwrap();
+            (receipt.status, receipt.prompt_written, calls)
+        }
+    };
+    let steered = "admit\nsend\n".to_owned();
+    fs::write(path.join("admit"), "busy").unwrap();
+    for (acknowledged, status, written) in [
+        ("true", AdmissionStatus::Accepted, Some(true)),
+        ("false", AdmissionStatus::Indeterminate, Some(true)),
+        ("refused", AdmissionStatus::Blocked, Some(false)),
+    ] {
+        fs::write(path.join("acknowledged"), acknowledged).unwrap();
+        assert_eq!(
+            send(SendMode::Steer).await,
+            (status, written, steered.clone())
+        );
+    }
+    assert_eq!(
+        send(SendMode::Idle).await,
+        (AdmissionStatus::Busy, Some(false), "admit\n".into())
+    );
+
+    sending_wakterm(path, true);
+    fs::write(path.join("steer"), "accepted").unwrap();
+    assert_eq!(
+        send(SendMode::Steer).await,
+        (AdmissionStatus::Accepted, Some(true), "send steer\n".into())
+    );
 }
 
 #[tokio::test]
@@ -286,7 +440,13 @@ printf '{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"observer_fa
     );
     let cli = WaktermCli::new(binary, "/tmp/non-production.sock", Duration::from_secs(2));
     let receipt = cli
-        .admit(EffectId::random(), &binding(), "prompt", true, 0)
+        .send(
+            EffectId::random(),
+            &binding(),
+            "prompt",
+            SendMode::Idle,
+            Some(0),
+        )
         .await
         .unwrap();
     assert_eq!(receipt.status, AdmissionStatus::ObserverFailure);
@@ -320,7 +480,13 @@ printf '{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"accepted","
         Duration::from_millis(500),
     );
     let receipt = cli
-        .admit(EffectId::random(), &binding(), "prompt", false, 0)
+        .send(
+            EffectId::random(),
+            &binding(),
+            "prompt",
+            SendMode::Idle,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(receipt.status, AdmissionStatus::Accepted);
@@ -351,7 +517,13 @@ printf '{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"busy","defi
         });
     let prompt = "x".repeat(512 * 1024);
     let receipt = cli
-        .admit(EffectId::random(), &binding(), &prompt, false, 0)
+        .send(
+            EffectId::random(),
+            &binding(),
+            &prompt,
+            SendMode::Idle,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(receipt.status, AdmissionStatus::Busy);
@@ -397,7 +569,7 @@ printf '{{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"%s","defin
         });
     let request = EffectId::random();
     let receipt = cli
-        .admit(request, &binding(), "prompt", false, 0)
+        .send(request, &binding(), "prompt", SendMode::Idle, None)
         .await
         .unwrap();
     assert_eq!(receipt.status, AdmissionStatus::Accepted);
@@ -596,8 +768,8 @@ printf '{{"schema":"wakterm.agent-api.v1","request_id":"%s","status":"accepted",
     let target = binding();
 
     let (first, second) = tokio::join!(
-        cli.admit(EffectId::random(), &target, "first", false, 0),
-        other.admit(EffectId::random(), &target, "second", false, 0),
+        cli.send(EffectId::random(), &target, "first", SendMode::Idle, None),
+        other.send(EffectId::random(), &target, "second", SendMode::Idle, None),
     );
     first.unwrap();
     second.unwrap();

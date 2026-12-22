@@ -102,7 +102,7 @@ A route can have audio transcribed before its agent sees it: `panetone route ens
 Signal subscription timeouts and transport disconnects reconnect inside the inbound worker, so a signal-cli restart does not take down Panetone's control, Telegram, or outbound workers.
 
 After authorization and routing, Panetone sends the message body unchanged except for sender labels on member-enabled Signal groups and attachment paths. An idle agent receives a normal admitted prompt. A busy agent receives immediate active-turn steering after Wakterm definitively confirms that admission did not write the prompt.
-Channel, topic, update, and reply metadata remain internal and do not alter what the harness sees. Local `panetone send` delivers into a busy target's active turn the same way by default; `--queue` waits for the target to become idle instead. Signal attachments are downloaded by signal-cli; Panetone appends their absolute local paths to the message so the harness can inspect them.
+Channel, topic, update, and reply metadata remain internal and do not alter what the harness sees. Local `panetone send` delivers into a busy target's active turn the same way by default, and `--mode` chooses otherwise. Signal attachments are downloaded by signal-cli; Panetone appends their absolute local paths to the message so the harness can inspect them.
 Telegram documents, audio files, voice notes, videos and video notes up to 20 MB are downloaded into an `attachments/telegram`
 directory beside the database before the update cursor advances. A voice note is saved as `voice.ogg` (Ogg Opus) and a video note as `video-note.mp4`, since Telegram gives them no file name; agents transcribe them themselves. Telegram
 photos use the largest available image size and the same durable download path.
@@ -174,10 +174,16 @@ target/release/panetone send \
   "Investigate the observer bug"
 ```
 
-An idle target starts a normal new turn. A busy target receives the message in its active turn, so a notice is not held until a long turn ends. Wait for the target to become idle instead when the message should start its own turn after the current work:
+An idle target starts a normal new turn. `--mode` says when a busy one reads the message, on every harness:
+
+- `steer`, the default for an agent's message: its running turn reads it after the current step. A harness that cannot do that, such as Gemini CLI, reads it when the turn ends, and the acknowledgement says so.
+- `idle`: it waits for the turn to end and starts its own.
+- `now`: the running turn is stopped, with the command it runs, and the message is read at once. Keep it for warnings that cannot wait.
+
+Wait for the target to become idle when the message should start its own turn after the current work:
 
 ```sh
-target/release/panetone send --queue \
+target/release/panetone send --mode idle \
   --to wow-sol \
   "When you finish, rerun the benchmark on the corrected data"
 ```
@@ -194,7 +200,7 @@ A local service that has to reach the owner without an agent, such as a login re
 
 Repeat `--to` to send one message to several targets, for example `panetone send --reply --to con-argon --to re-opus "..."`. Each target gets its own request, so each owes its own reply. Instead of the full acknowledgement, the command prints one JSON line per target, in order, with `target`, `request_id`, `accepted`, `delivery_state` and `reply_pending`, or `accepted: false` and an `error`, and it fails if any target was not accepted. With `--id`, each target's request ID is a version 5 UUID of that ID and the target name, so rerunning the same command with the same `--id` delivers nothing twice.
 
-A sender outside Wakterm, such as a remote assistant with shell access, names itself with `--as NAME`, for example `panetone send --as orch --to wakterm "..."`. The target sees `From: orch (external)`, and such a send is one-way, since there is no agent to return a final to. It waits for a busy target's turn to end; add `--urgent` to a message that must enter the active turn at once, such as an alarm. A systemd service that sends without `--as` is named after its unit: a send from `p2-window-watch.service` arrives as `From: p2-window-watch (external)`. Inside a Wakterm pane, or from a terminal session, a send Wakterm cannot place still fails, so an agent is never named after a service. A script that sends notifications this way should follow the [retry rules](docs/control-protocol.md#idempotency-and-retries): stop on exit status 0, and reuse one `--id` per event so a retry never delivers twice. Use `--from ROUTE` to override the calling pane's route for the shared channel mirror and audit identity. A final callback still returns to the exact calling agent while it remains live. If that agent has exited, Panetone falls back to the selected source route's current agent.
+A sender outside Wakterm, such as a remote assistant with shell access, names itself with `--as NAME`, for example `panetone send --as orch --to wakterm "..."`. The target sees `From: orch (external)`, and such a send is one-way, since there is no agent to return a final to. It waits for a busy target's turn to end unless it gives another `--mode`; a script should always give one, since the default will become `steer` for every sender. `--queue` and `--urgent` are the older names of `--mode idle` and, for such a sender, `--mode steer`, and will be removed. A systemd service that sends without `--as` is named after its unit: a send from `p2-window-watch.service` arrives as `From: p2-window-watch (external)`. Inside a Wakterm pane, or from a terminal session, a send Wakterm cannot place still fails, so an agent is never named after a service. A script that sends notifications this way should follow the [retry rules](docs/control-protocol.md#idempotency-and-retries): stop on exit status 0, and reuse one `--id` per event so a retry never delivers twice. Use `--from ROUTE` to override the calling pane's route for the shared channel mirror and audit identity. A final callback still returns to the exact calling agent while it remains live. If that agent has exited, Panetone falls back to the selected source route's current agent.
 
 Chat with every agent on a route at once from a terminal:
 

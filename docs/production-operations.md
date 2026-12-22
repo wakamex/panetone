@@ -195,9 +195,9 @@ The event, outbox, inbox, busy-target and return workers retry a failed pass in 
   attempt that may have posted, so its retry is labeled `[resent]`.
 - An admission a restart interrupted is asked of Wakterm again under the same
   request ID, since Wakterm writes a prompt at most once per ID and answers a
-  repeated request with its first receipt. A steer into a busy turn that a
-  restart interrupted may have been typed, so a send becomes indeterminate and
-  a channel message waits for proof.
+  repeated request with its first receipt. With a Wakterm that lacks
+  `agent_send_modes.v1`, a message a restart interrupted while it was typed
+  into a busy turn can be delivered twice.
 - An inbound message Wakterm refuses for good, as invalid or unsupported, is
   not retried: it becomes `failed` and its sender gets one `[undelivered]`
   notice. When the refusal is an admission ID Wakterm already holds for

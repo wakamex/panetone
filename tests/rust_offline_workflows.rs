@@ -3,7 +3,7 @@ use std::sync::Arc;
 use panetone::channels::RecordingChannels;
 use panetone::domain::{
     AdmissionStatus, AgentBinding, ChannelBinding, ChannelKind, DeliveryState, Route, RouteId,
-    SendCommand, WorkflowId, WorkflowState,
+    SendCommand, SendMode, WorkflowId, WorkflowState,
 };
 use panetone::service::{FaultInjector, FaultPoint, OfflineService, ServiceError};
 use panetone::store::StoreHandle;
@@ -45,7 +45,7 @@ fn command(value: u128, return_final: bool) -> SendCommand {
         target: "target".into(),
         message: "do the work".into(),
         return_final,
-        steer: false,
+        mode: SendMode::Idle,
         reply: false,
         timeout_ms: 0,
     }
@@ -349,22 +349,20 @@ async fn explicit_steering_redirects_a_busy_target_once_and_returns_its_acknowle
     let service = OfflineService::new(store.clone(), wakterm, RecordingChannels::default());
     let (source, target) = routes();
     let mut request = command(120, false);
-    request.steer = true;
+    request.mode = SendMode::Steer;
 
     let ack = service
         .submit(request.clone(), &source, &target, 100)
         .await
         .unwrap();
-    assert_eq!(ack.delivery_state, "steered");
+    assert_eq!(ack.delivery_state, "submitted");
     assert!(ack.submitted);
-    assert_eq!(ack.steering_acknowledged, Some(true));
     assert_eq!(service.wakterm().steering_calls().len(), 1);
     assert!(
         service.wakterm().steering_calls()[0]
             .prompt
             .contains("From: source (codex)")
     );
-    assert!(service.channels().calls()[1].body.starts_with("[steered]"));
 
     let duplicate = service
         .submit(request.clone(), &source, &target, 200)
@@ -372,13 +370,65 @@ async fn explicit_steering_redirects_a_busy_target_once_and_returns_its_acknowle
         .unwrap();
     assert_eq!(duplicate, ack);
     assert_eq!(service.wakterm().steering_calls().len(), 1);
-    assert_eq!(service.channels().calls().len(), 2);
+    assert_eq!(service.channels().calls().len(), 1);
     let mut queued_mode = request;
-    queued_mode.steer = false;
+    queued_mode.mode = SendMode::Idle;
     assert!(matches!(
         service.submit(queued_mode, &source, &target, 300).await,
         Err(ServiceError::IdempotencyConflict)
     ));
+    drop(service);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_send_that_stops_a_turn_says_so_and_a_blocked_one_waits_with_its_reason() {
+    let directory = tempdir().unwrap();
+    let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();
+    let wakterm = FakeWakterm::new(contract());
+    wakterm.script_receipts([AdmissionStatus::Busy, AdmissionStatus::Blocked]);
+    let service = OfflineService::new(store.clone(), wakterm, RecordingChannels::default());
+    let (source, target) = routes();
+    let mut request = command(140, false);
+    request.mode = SendMode::Now;
+    let ack = service
+        .submit(request, &source, &target, 100)
+        .await
+        .unwrap();
+    assert_eq!(ack.delivery_state, "submitted");
+    assert_eq!(
+        ack.delivery_detail.as_deref(),
+        Some("The target's running turn was stopped for the message.")
+    );
+    assert_eq!(service.wakterm().steering_calls().len(), 1);
+
+    let mut request = command(141, false);
+    request.mode = SendMode::Steer;
+    let id = request.id;
+    let ack = service
+        .submit(request, &source, &target, 200)
+        .await
+        .unwrap();
+    assert_eq!(ack.delivery_state, "queued");
+    assert!(!ack.submitted);
+    assert!(ack.delivery_detail.unwrap().contains("fake Blocked"));
+    let state = store
+        .get_workflow(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow
+        .state;
+    assert_eq!(state, WorkflowState::AwaitingTargetIdle);
+    service.retry_busy_target(id, &target, 300).await.unwrap();
+    let state = store
+        .get_workflow(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow
+        .state;
+    assert_eq!(state, WorkflowState::Completed);
     drop(service);
     store.shutdown().await.unwrap();
 }
@@ -394,7 +444,7 @@ async fn explicit_steering_starts_a_normal_turn_when_the_target_is_idle() {
     );
     let (source, target) = routes();
     let mut request = command(121, false);
-    request.steer = true;
+    request.mode = SendMode::Steer;
 
     let ack = service
         .submit(request, &source, &target, 100)
@@ -402,59 +452,10 @@ async fn explicit_steering_starts_a_normal_turn_when_the_target_is_idle() {
         .unwrap();
     assert_eq!(ack.delivery_state, "submitted");
     assert!(ack.submitted);
-    assert_eq!(ack.steering_acknowledged, None);
     assert_eq!(service.wakterm().calls().len(), 1);
     assert!(service.wakterm().steering_calls().is_empty());
     drop(service);
     store.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn crash_after_steering_recovers_indeterminate_without_a_second_write() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("state.sqlite3");
-    let store = StoreHandle::open(&path).unwrap();
-    let wakterm = FakeWakterm::new(contract());
-    wakterm.script_receipts([AdmissionStatus::Busy]);
-    let faults = Arc::new(FaultInjector::default());
-    faults.arm(FaultPoint::AfterSteeringEffect);
-    let service =
-        OfflineService::with_faults(store.clone(), wakterm, RecordingChannels::default(), faults);
-    let (source, target) = routes();
-    let mut request = command(123, false);
-    request.steer = true;
-
-    assert!(matches!(
-        service.submit(request.clone(), &source, &target, 100).await,
-        Err(ServiceError::Injected(FaultPoint::AfterSteeringEffect))
-    ));
-    assert_eq!(service.wakterm().steering_calls().len(), 1);
-    drop(service);
-    store.shutdown().await.unwrap();
-
-    let reopened = StoreHandle::open(&path).unwrap();
-    assert_eq!(
-        reopened
-            .get_workflow(request.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .workflow
-            .state,
-        WorkflowState::Indeterminate
-    );
-    let replacement = OfflineService::new(
-        reopened.clone(),
-        FakeWakterm::new(contract()),
-        RecordingChannels::default(),
-    );
-    assert!(matches!(
-        replacement.submit(request, &source, &target, 200).await,
-        Err(ServiceError::AdmissionFailed(WorkflowState::Indeterminate))
-    ));
-    assert!(replacement.wakterm().steering_calls().is_empty());
-    drop(replacement);
-    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -469,7 +470,7 @@ async fn crash_after_durable_steering_receipt_finishes_with_the_same_acknowledge
         OfflineService::with_faults(store.clone(), wakterm, RecordingChannels::default(), faults);
     let (source, target) = routes();
     let mut request = command(124, false);
-    request.steer = true;
+    request.mode = SendMode::Steer;
 
     assert!(matches!(
         service.submit(request.clone(), &source, &target, 100).await,
@@ -480,10 +481,8 @@ async fn crash_after_durable_steering_receipt_finishes_with_the_same_acknowledge
         .submit(request, &source, &target, 200)
         .await
         .unwrap();
-    assert_eq!(ack.delivery_state, "steered");
-    assert_eq!(ack.steering_acknowledged, Some(true));
+    assert_eq!(ack.delivery_state, "submitted");
     assert_eq!(service.wakterm().steering_calls().len(), 1);
-    assert!(service.channels().calls()[1].body.starts_with("[steered]"));
     drop(service);
     store.shutdown().await.unwrap();
 }
@@ -497,14 +496,14 @@ async fn a_reply_request_is_steered_into_a_busy_target_and_opens_a_reply_debt() 
     let service = OfflineService::new(store.clone(), wakterm, RecordingChannels::default());
     let (source, target) = routes();
     let mut request = command(122, false);
-    request.steer = true;
+    request.mode = SendMode::Steer;
     request.reply = true;
 
     let ack = service
         .submit(request.clone(), &source, &target, 100)
         .await
         .unwrap();
-    assert_eq!(ack.delivery_state, "steered");
+    assert_eq!(ack.delivery_state, "submitted");
     assert_eq!(ack.reply_mode, "tagged_reply");
     assert!(ack.reply_pending);
     assert!(ack.reply_detail.unwrap().contains("[panetone:reply]"));
@@ -1082,7 +1081,7 @@ async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
     let (source, target) = routes();
     let send = |value| {
         let mut request = command(value, false);
-        request.steer = true;
+        request.mode = SendMode::Steer;
         request.reply = true;
         request.message = format!("question {value}");
         request
@@ -1091,11 +1090,10 @@ async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
     let lost = send(131);
     let answered = send(132);
     for request in [&taken, &lost, &answered] {
-        let ack = service
+        service
             .submit(request.clone(), &source, &target, 100)
             .await
             .unwrap();
-        assert_eq!(ack.steering_acknowledged, Some(false));
     }
     let state = |id| {
         let store = store.clone();
@@ -1110,7 +1108,7 @@ async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
         }
     };
     assert_eq!(state(taken.id).await, WorkflowState::Submitted);
-    assert_eq!(service.settle_steered_sends(200).await.unwrap(), 0);
+    assert_eq!(service.settle_unconfirmed_sends(200).await.unwrap(), 0);
 
     // The target records taking the first message.
     let typed = &service.wakterm().steering_calls()[0].prompt;
@@ -1145,7 +1143,7 @@ async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
         .await
         .unwrap();
     // The first is recorded, and the third's reply shows it was taken.
-    assert_eq!(service.settle_steered_sends(300).await.unwrap(), 2);
+    assert_eq!(service.settle_unconfirmed_sends(300).await.unwrap(), 2);
     assert_eq!(state(taken.id).await, WorkflowState::Completed);
     assert_eq!(state(answered.id).await, WorkflowState::Completed);
     assert_eq!(state(lost.id).await, WorkflowState::Submitted);
@@ -1156,7 +1154,7 @@ async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
     let window_ms = 10 * 60 * 1000;
     assert_eq!(
         service
-            .settle_steered_sends(100 + window_ms - 1)
+            .settle_unconfirmed_sends(100 + window_ms - 1)
             .await
             .unwrap(),
         0
@@ -1164,7 +1162,7 @@ async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
     assert_eq!(state(lost.id).await, WorkflowState::Submitted);
     assert_eq!(
         service
-            .settle_steered_sends(100 + window_ms + 60 * 1000)
+            .settle_unconfirmed_sends(100 + window_ms + 60 * 1000)
             .await
             .unwrap(),
         1
@@ -1244,7 +1242,7 @@ async fn a_written_but_unconfirmed_prompt_waits_for_the_target_to_record_it() {
         .ingest_agent_events(100, 101, vec![event], agents, 300)
         .await
         .unwrap();
-    assert_eq!(service.settle_steered_sends(300).await.unwrap(), 1);
+    assert_eq!(service.settle_unconfirmed_sends(300).await.unwrap(), 1);
     assert_eq!(state().await, WorkflowState::Completed);
     drop(service);
     store.shutdown().await.unwrap();

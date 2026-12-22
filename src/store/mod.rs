@@ -123,8 +123,6 @@ pub struct InboxItem {
     /// Wakterm's admission receipt, kept so a lost delivery can be traced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<AdmissionReceipt>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steering_acknowledged: Option<bool>,
     /// What proves the message reached its agent if Wakterm cannot confirm
     /// the delivery itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -88,7 +88,6 @@ impl InboundIngestor {
             state: "pending".into(),
             created_at_ms: now_ms,
             receipt: None,
-            steering_acknowledged: None,
             proof: None,
             transcribed: false,
             admission_round: 0,

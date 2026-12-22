@@ -2,8 +2,8 @@ use std::fs;
 
 use panetone::domain::{
     AdmissionReceipt, AdmissionStatus, AgentBinding, CallbackDelivery, ChannelBinding, ChannelKind,
-    DeliveryState, EffectId, OutboxItem, OutboxState, Route, RouteId, SendCommand, WorkflowId,
-    WorkflowState,
+    DeliveryState, EffectId, OutboxItem, OutboxState, Route, RouteId, SendCommand, SendMode,
+    WorkflowId, WorkflowState,
 };
 use panetone::store::{
     ClaimResult, DeliveryProof, DestinationDelivery, InboxItem, ReturnDelivery, StoreError,
@@ -38,7 +38,7 @@ fn command(request_id: WorkflowId, message: &str) -> SendCommand {
         target: "target".into(),
         message: message.into(),
         return_final: false,
-        steer: false,
+        mode: SendMode::Idle,
         reply: false,
         timeout_ms: 30_000,
     }
@@ -243,6 +243,7 @@ async fn a_restart_requeues_interrupted_admissions_and_not_interrupted_steers() 
         agent_id: Some(queued.workflow.observed_target.agent_id.clone()),
         incarnation_id: Some(queued.workflow.observed_target.incarnation_id.clone()),
         detail: None,
+        interrupted: false,
     };
     let observed = queued.workflow.observed_target.clone();
     queued
@@ -514,7 +515,6 @@ async fn routes_outbox_inbox_and_metadata_are_durable_and_deduplicated() {
         state: "pending".into(),
         created_at_ms: 100,
         receipt: None,
-        steering_acknowledged: None,
         proof: None,
         transcribed: false,
         admission_round: 0,
@@ -581,7 +581,6 @@ async fn a_restart_retries_an_interrupted_admission_and_awaits_proof_of_a_steer(
             state: "pending".into(),
             created_at_ms: 100,
             receipt: None,
-            steering_acknowledged: None,
             proof: None,
             transcribed: false,
             admission_round: 0,

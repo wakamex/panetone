@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -9,11 +10,11 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::domain::{AdmissionReceipt, AdmissionStatus, AgentBinding, EffectId};
+use crate::domain::{AdmissionReceipt, AdmissionStatus, AgentBinding, EffectId, SendMode};
 
 use super::{AgentCatalog, ContractError, EventRead, EventRecord, join_catalog_binding};
 
@@ -94,7 +95,7 @@ pub struct ReturnTerminal {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct SteeringReceipt {
+struct SteeringReceipt {
     agent_id: String,
     pane_id: u64,
     submitted: bool,
@@ -127,7 +128,7 @@ struct SteeringAcknowledgement {
 }
 
 impl SteeringReceipt {
-    pub fn validate(&self, binding: &AgentBinding) -> Result<(), WaktermCliError> {
+    fn validate(&self, binding: &AgentBinding) -> Result<(), WaktermCliError> {
         if self.agent_id != binding.agent_id
             || binding.pane_id != Some(self.pane_id)
             || !self.submitted
@@ -136,10 +137,16 @@ impl SteeringReceipt {
         }
         Ok(())
     }
+}
 
-    pub fn acknowledged(&self) -> bool {
-        self.acknowledgement.acknowledged
-    }
+/// A file's inode and modification time, or nothing when it is missing.
+type FileStamp = Option<(u64, i64, i64)>;
+
+/// Wakterm's capabilities, and the binary and socket that reported them.
+#[derive(Debug)]
+struct CachedCapabilities {
+    reported_by: [FileStamp; 2],
+    capabilities: AgentApiCapabilities,
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +155,7 @@ pub struct WaktermCli {
     socket: PathBuf,
     deadline: Duration,
     admission: AdmissionTiming,
-    capabilities: Arc<OnceCell<AgentApiCapabilities>>,
+    capabilities: Arc<Mutex<Option<CachedCapabilities>>>,
     event_follower: Arc<Mutex<Option<EventFollower>>>,
     /// One lock per agent, held while a prompt is written to its pane. Two
     /// prompts written at once would be recorded by the agent as one input.
@@ -177,8 +184,6 @@ pub enum WaktermCliError {
     Join(#[from] tokio::task::JoinError),
     #[error("Wakterm CLI rejected the operation: {0}")]
     Rejected(String),
-    #[error("Wakterm did not send because the target cannot take input now: {0}")]
-    TargetBlocked(String),
     #[error("Wakterm CLI returned malformed JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("incompatible Wakterm Agent API schema {schema:?} major {major}")]
@@ -475,7 +480,7 @@ impl WaktermCli {
             socket: socket.into(),
             deadline,
             admission: AdmissionTiming::default(),
-            capabilities: Arc::new(OnceCell::new()),
+            capabilities: Arc::default(),
             event_follower: Arc::new(Mutex::new(None)),
             pane_writes: Arc::default(),
         }
@@ -506,16 +511,28 @@ impl WaktermCli {
         }
     }
 
+    /// What Wakterm can do, asked again when its binary or its server's socket
+    /// has been replaced, so an upgrade needs no restart here.
     pub async fn capabilities(&self) -> Result<AgentApiCapabilities, WaktermCliError> {
-        self.capabilities
-            .get_or_try_init(|| async {
-                let capabilities: AgentApiCapabilities =
-                    self.run_json(&["agent", "capabilities"], None).await?;
-                capabilities.validate_current()?;
-                Ok(capabilities)
-            })
-            .await
-            .cloned()
+        let stamp = |path: &Path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some((metadata.ino(), metadata.mtime(), metadata.mtime_nsec()))
+        };
+        let reported_by = [stamp(&self.binary), stamp(&self.socket)];
+        let mut cached = self.capabilities.lock().await;
+        if let Some(cached) = cached.as_ref()
+            && cached.reported_by == reported_by
+        {
+            return Ok(cached.capabilities.clone());
+        }
+        let capabilities: AgentApiCapabilities =
+            self.run_json(&["agent", "capabilities"], None).await?;
+        capabilities.validate_current()?;
+        *cached = Some(CachedCapabilities {
+            reported_by,
+            capabilities: capabilities.clone(),
+        });
+        Ok(capabilities)
     }
 
     pub async fn catalog(&self) -> Result<AgentCatalog, WaktermCliError> {
@@ -624,13 +641,16 @@ impl WaktermCli {
         lock.lock_owned().await
     }
 
-    pub async fn admit(
+    /// Sends a message and returns Wakterm's receipt. A refused message was not
+    /// written and can be sent again under the same request ID. One a harness
+    /// cannot read during a turn is `busy` until the turn ends.
+    pub async fn send(
         &self,
         request_id: EffectId,
         binding: &AgentBinding,
         prompt: &str,
-        return_final: bool,
-        final_timeout_ms: u64,
+        mode: SendMode,
+        return_final: Option<u64>,
     ) -> Result<AdmissionReceipt, WaktermCliError> {
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(WaktermCliError::InputTooLarge(MAX_PROMPT_BYTES));
@@ -638,25 +658,33 @@ impl WaktermCli {
         if let Some(profile) = crate::endchat::profile(binding) {
             return endchat_admit(request_id, binding, profile, prompt).await;
         }
-        self.capabilities().await?;
         let _writing = self.pane_write(binding).await;
-        let request_id = request_id.to_string();
-        let mut owned = vec![
-            "agent".to_owned(),
-            "admit".to_owned(),
-            binding.agent_id.clone(),
-            "--exact-agent-id".to_owned(),
-            "--incarnation".to_owned(),
-            binding.incarnation_id.clone(),
-            "--request-id".to_owned(),
-            request_id,
-        ];
-        if return_final {
-            owned.push("--return-final".to_owned());
-            owned.push("--final-timeout-ms".to_owned());
-            owned.push(final_timeout_ms.to_string());
+        let receipt = self
+            .send_settled(request_id, binding, prompt, mode, return_final)
+            .await?;
+        if receipt.status != AdmissionStatus::Unsupported || mode == SendMode::Idle {
+            return Ok(receipt);
         }
-        let borrowed = owned.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut waiting = self
+            .send_settled(request_id, binding, prompt, SendMode::Idle, return_final)
+            .await?;
+        if waiting.status == AdmissionStatus::Busy {
+            waiting.detail = Some(match mode {
+                SendMode::Now => format!("Wakterm cannot stop a {} turn", binding.harness),
+                _ => format!("{} cannot read a message during a turn", binding.harness),
+            });
+        }
+        Ok(waiting)
+    }
+
+    async fn send_settled(
+        &self,
+        request_id: EffectId,
+        binding: &AgentBinding,
+        prompt: &str,
+        mode: SendMode,
+        return_final: Option<u64>,
+    ) -> Result<AdmissionReceipt, WaktermCliError> {
         // Wakterm writes a request ID's prompt at most once: repeating the same
         // call returns the first attempt's receipt, waiting for it while it
         // runs, or admits the prompt if that attempt never wrote it. So an
@@ -665,7 +693,28 @@ impl WaktermCli {
         let started = std::time::Instant::now();
         let mut retries = self.admission.retry_delays.iter();
         loop {
-            let result = self.admit_once(&borrowed, prompt).await;
+            // Asked on every attempt, since Wakterm may be upgraded between two.
+            let result = match self.capabilities().await {
+                Ok(capabilities) => {
+                    let has_modes = capabilities.capabilities.contains("agent_send_modes.v1");
+                    let result = self
+                        .send_once(request_id, binding, prompt, mode, return_final, has_modes)
+                        .await;
+                    match &result {
+                        Ok(receipt)
+                            if !has_modes
+                                && mode != SendMode::Idle
+                                && receipt.status == AdmissionStatus::Busy =>
+                        {
+                            return self
+                                .steer_without_modes(receipt.clone(), binding, prompt)
+                                .await;
+                        }
+                        _ => result,
+                    }
+                }
+                Err(error) => Err(error),
+            };
             let unsettled = match &result {
                 Ok(receipt) => {
                     receipt.status == AdmissionStatus::Indeterminate
@@ -691,16 +740,38 @@ impl WaktermCli {
         }
     }
 
-    async fn admit_once(
+    async fn send_once(
         &self,
-        args: &[&str],
+        request_id: EffectId,
+        binding: &AgentBinding,
         prompt: &str,
+        mode: SendMode,
+        return_final: Option<u64>,
+        has_modes: bool,
     ) -> Result<AdmissionReceipt, WaktermCliError> {
-        // Wakterm accepts a one-way prompt only after the agent starts a turn,
-        // waiting up to its confirmation window before answering.
+        let request_id = request_id.to_string();
+        let timeout = return_final.unwrap_or_default().to_string();
+        let mut args = vec![
+            "agent",
+            if has_modes { "send" } else { "admit" },
+            binding.agent_id.as_str(),
+            "--exact-agent-id",
+            "--incarnation",
+            binding.incarnation_id.as_str(),
+            "--request-id",
+            request_id.as_str(),
+        ];
+        if has_modes {
+            args.extend(["--mode", mode.as_str()]);
+        }
+        if return_final.is_some() {
+            args.extend(["--return-final", "--final-timeout-ms", timeout.as_str()]);
+        }
+        // Wakterm accepts a prompt only after the agent takes it, waiting up
+        // to its confirmation window before answering.
         let output = self
             .run_command(
-                args,
+                &args,
                 Some(prompt.as_bytes()),
                 true,
                 self.deadline + self.admission.confirmation,
@@ -713,16 +784,15 @@ impl WaktermCli {
         Ok(wire.receipt)
     }
 
-    pub async fn steer(
+    /// Types a message a Wakterm without send modes found the target too busy
+    /// to start a turn with into the running turn. That command names no
+    /// request, so it is never repeated.
+    async fn steer_without_modes(
         &self,
+        busy: AdmissionReceipt,
         binding: &AgentBinding,
         prompt: &str,
-    ) -> Result<SteeringReceipt, WaktermCliError> {
-        if prompt.len() > MAX_PROMPT_BYTES {
-            return Err(WaktermCliError::InputTooLarge(MAX_PROMPT_BYTES));
-        }
-        self.capabilities().await?;
-        let _writing = self.pane_write(binding).await;
+    ) -> Result<AdmissionReceipt, WaktermCliError> {
         let output = self
             .run_command(
                 &["agent", "send", binding.agent_id.as_str()],
@@ -731,15 +801,30 @@ impl WaktermCli {
                 self.deadline + STEER_ACK_WINDOW,
             )
             .await?;
-        let receipt: SteeringReceipt = serde_json::from_slice(&output)?;
-        if let Some(refusal) = receipt.refusal {
-            return Err(WaktermCliError::TargetBlocked(format!(
-                "{}: {}",
-                refusal.reason, refusal.detail
-            )));
+        let steering: SteeringReceipt = serde_json::from_slice(&output)?;
+        if let Some(refusal) = &steering.refusal {
+            return Ok(AdmissionReceipt {
+                status: AdmissionStatus::Blocked,
+                detail: Some(format!("{}: {}", refusal.reason, refusal.detail)),
+                ..busy
+            });
         }
-        receipt.validate(binding)?;
-        Ok(receipt)
+        steering.validate(binding)?;
+        let acknowledged = steering.acknowledgement.acknowledged;
+        Ok(AdmissionReceipt {
+            status: if acknowledged {
+                AdmissionStatus::Accepted
+            } else {
+                AdmissionStatus::Indeterminate
+            },
+            definitive: acknowledged,
+            prompt_written: Some(true),
+            detail: (!acknowledged).then(|| {
+                "it was typed into the busy agent's turn, but the agent did not acknowledge it"
+                    .into()
+            }),
+            ..busy
+        })
     }
 
     pub async fn resolve_approval(
@@ -1108,6 +1193,7 @@ async fn endchat_admit(
         agent_id: Some(binding.agent_id.clone()),
         incarnation_id: Some(binding.incarnation_id.clone()),
         detail,
+        interrupted: false,
     })
 }
 

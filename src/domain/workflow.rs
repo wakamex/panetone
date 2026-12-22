@@ -12,14 +12,53 @@ pub struct SendCommand {
     pub message: String,
     #[serde(default)]
     pub return_final: bool,
-    #[serde(default)]
-    pub steer: bool,
+    #[serde(default, alias = "steer", deserialize_with = "mode_or_steer")]
+    pub mode: SendMode,
     /// The sender wants a reply: the target owes one until it sends a message
     /// tagged `[panetone:reply]` or the sender cancels the request.
     #[serde(default)]
     pub reply: bool,
     #[serde(default)]
     pub timeout_ms: u64,
+}
+
+/// When a busy target reads a message. A target waiting for input starts a
+/// turn with it in every mode.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    /// The running turn reads it after its current step.
+    Steer,
+    /// It waits until the target's turn ends.
+    #[default]
+    Idle,
+    /// The running turn is stopped, and the target reads it at once.
+    Now,
+}
+
+impl SendMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Idle => "idle",
+            Self::Now => "now",
+        }
+    }
+}
+
+/// Sends stored before there were modes say only whether they steer.
+fn mode_or_steer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SendMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Steer(bool),
+        Mode(SendMode),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Steer(true) => SendMode::Steer,
+        Stored::Steer(false) => SendMode::Idle,
+        Stored::Mode(mode) => mode,
+    })
 }
 
 pub fn semantic_request_hash(command: &SendCommand) -> String {
@@ -40,11 +79,10 @@ pub fn semantic_request_hash(command: &SendCommand) -> String {
         digest.update([0]);
     }
     digest.update(command.timeout_ms.to_string().as_bytes());
-    // Preserve the semantic hash of existing/default queued sends. Steering is
-    // an additive mode and must conflict with a queued send using the same ID.
-    if command.steer {
+    // An idle send keeps the hash it had before there were modes.
+    if command.mode != SendMode::Idle {
         digest.update([0]);
-        digest.update(b"steer");
+        digest.update(command.mode.as_str().as_bytes());
     }
     if command.reply {
         digest.update([0]);
@@ -59,7 +97,10 @@ pub const SEMANTIC_HASH_KIND: &str = "semantic_v1";
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionStatus {
     Accepted,
+    /// A turn is running, or another message is being written.
     Busy,
+    /// A dialog, a question, a startup prompt or a draft is in the way.
+    Blocked,
     Unsupported,
     Unavailable,
     StaleIncarnation,
@@ -78,6 +119,10 @@ pub struct AdmissionReceipt {
     pub agent_id: Option<String>,
     pub incarnation_id: Option<String>,
     pub detail: Option<String>,
+    /// A running turn was stopped for the message, which can be true even
+    /// when the message was then refused.
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 impl AdmissionReceipt {
@@ -205,7 +250,7 @@ impl Workflow {
                 self.submitted_target = Some(binding.clone());
                 WorkflowState::Submitted
             }
-            AdmissionStatus::Busy => WorkflowState::AwaitingTargetIdle,
+            AdmissionStatus::Busy | AdmissionStatus::Blocked => WorkflowState::AwaitingTargetIdle,
             AdmissionStatus::Indeterminate => WorkflowState::Indeterminate,
             _ => WorkflowState::Failed,
         };
@@ -264,7 +309,7 @@ impl CallbackDelivery {
         }
         self.state = match receipt.status {
             AdmissionStatus::Accepted => DeliveryState::Delivered,
-            AdmissionStatus::Busy => DeliveryState::Pending,
+            AdmissionStatus::Busy | AdmissionStatus::Blocked => DeliveryState::Pending,
             AdmissionStatus::Indeterminate => DeliveryState::Indeterminate,
             _ => DeliveryState::Failed,
         };
@@ -336,7 +381,24 @@ mod tests {
             agent_id: Some("agent-target".into()),
             incarnation_id: Some("incarnation-1".into()),
             detail: None,
+            interrupted: false,
         }
+    }
+
+    #[test]
+    fn a_send_stored_before_modes_keeps_whether_it_steers() {
+        let stored = |field: &str| {
+            let id = uuid::Uuid::nil();
+            serde_json::from_str::<SendCommand>(&format!(
+                r#"{{"id":"{id}","source":"a","target":"b","message":"c"{field}}}"#
+            ))
+            .unwrap()
+            .mode
+        };
+        assert_eq!(stored(r#","steer":true"#), SendMode::Steer);
+        assert_eq!(stored(r#","steer":false"#), SendMode::Idle);
+        assert_eq!(stored(""), SendMode::Idle);
+        assert_eq!(stored(r#","mode":"now""#), SendMode::Now);
     }
 
     #[test]
@@ -348,7 +410,7 @@ mod tests {
             target: "target".into(),
             message: "hello".into(),
             return_final: false,
-            steer: false,
+            mode: SendMode::Idle,
             reply: false,
             timeout_ms: 0,
         };
@@ -358,7 +420,7 @@ mod tests {
             semantic_request_hash(&explicit)
         );
         let mut steering = omitted.clone();
-        steering.steer = true;
+        steering.mode = SendMode::Steer;
         assert_ne!(
             semantic_request_hash(&omitted),
             semantic_request_hash(&steering)

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use panetone::channels::{RealChannels, TelegramClient};
 use panetone::domain::{
-    AgentBinding, ChannelBinding, Route, RouteId, SendCommand, WorkflowId, WorkflowState,
+    AgentBinding, ChannelBinding, Route, RouteId, SendCommand, SendMode, WorkflowId, WorkflowState,
 };
 use panetone::service::OfflineService;
 use panetone::service::ServiceError;
@@ -148,7 +148,7 @@ fi
         target: "Target".into(),
         message: "perform the review".into(),
         return_final: false,
-        steer: false,
+        mode: SendMode::Idle,
         reply: false,
         timeout_ms: 0,
     };
@@ -246,7 +246,7 @@ fi
         target: "Target".into(),
         message: "perform the review".into(),
         return_final: false,
-        steer: false,
+        mode: SendMode::Idle,
         reply: false,
         timeout_ms: 0,
     };
@@ -348,7 +348,7 @@ fi
         target: "Target".into(),
         message: "must remain audit-first".into(),
         return_final: false,
-        steer: false,
+        mode: SendMode::Idle,
         reply: false,
         timeout_ms: 0,
     };
@@ -492,7 +492,7 @@ fi
         target: "Target".into(),
         message: "must remain audit-first".into(),
         return_final: false,
-        steer: false,
+        mode: SendMode::Idle,
         reply: false,
         timeout_ms: 0,
     };

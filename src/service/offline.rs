@@ -7,8 +7,8 @@ use thiserror::Error;
 use crate::channels::{RealChannels, RecordingChannels};
 use crate::domain::{
     AdmissionStatus, AgentBinding, CallbackDelivery, ChannelBinding, ChannelKind, DeliveryState,
-    EffectId, OutboxItem, OutboxState, Route, RouteId, SendCommand, WorkflowId, WorkflowState,
-    signal_group_account, strip_invisible,
+    EffectId, OutboxItem, OutboxState, Route, RouteId, SendCommand, SendMode, WorkflowId,
+    WorkflowState, signal_group_account, strip_invisible,
 };
 use crate::store::{
     ClaimResult, DeliveryProof, DestinationDelivery, ReplyDebt, ReturnDelivery, StoreError,
@@ -22,16 +22,12 @@ const SEND_PROOF_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// How long a workflow waits for the outbox worker to finish sending a post
 /// it took first; longer than a Telegram send's own deadline.
 const OUTBOX_HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-use crate::wakterm::{
-    ContractError, EventRead, FakeWakterm, TerminalResult, WaktermCli, WaktermCliError,
-};
+use crate::wakterm::{ContractError, EventRead, FakeWakterm, TerminalResult, WaktermCli};
 
 const ACCEPTED_DETAIL: &str = "prompt accepted by Wakterm";
 const UNCONFIRMED_DETAIL: &str =
     "prompt written but not confirmed; waiting for the agent to record it";
-const QUEUED_DETAIL: &str = "The target is busy, so the message is queued and Panetone delivers it when the target is idle. Do not send it again.";
-const STEERED_DETAIL: &str =
-    "The target was busy, so the message was delivered into its active turn.";
+const INTERRUPTED_DETAIL: &str = "The target's running turn was stopped for the message.";
 const TAGGED_REPLY_DETAIL: &str = "The target owes you a reply until it sends a message tagged [panetone:reply]; it arrives as a separate cross-agent message, in this turn or a later one. Panetone reminds the target after its turns until then, and panetone cancel REQUEST_ID withdraws the request.";
 const ASYNC_REPLY_DETAIL: &str = "This command does not wait for completion. Panetone mirrors the final to the source route's channel when it arrives and delivers the agent callback when the source agent is idle.";
 
@@ -40,8 +36,8 @@ pub struct ServiceAck {
     pub accepted: bool,
     pub delivery_state: String,
     pub submitted: bool,
-    /// What a `queued` state means for the sender, so `submitted: false`
-    /// is not read as a failure.
+    /// Why a `queued` message waits, so `submitted: false` is not read as a
+    /// failure, or that a submitted one stopped a running turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_detail: Option<String>,
     pub reply_pending: bool,
@@ -49,24 +45,23 @@ pub struct ServiceAck {
     pub reply_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steering_acknowledged: Option<bool>,
 }
 
 impl ServiceAck {
-    fn queued(command: &SendCommand) -> Self {
-        Self::new("queued", false, command)
-    }
-
-    fn submitted(command: &SendCommand) -> Self {
-        Self::new("submitted", true, command)
-    }
-
-    fn steered(acknowledged: bool, command: &SendCommand) -> Self {
+    fn queued(record: &StoredWorkflow) -> Self {
         Self {
-            delivery_detail: Some(STEERED_DETAIL.into()),
-            steering_acknowledged: Some(acknowledged),
-            ..Self::new("steered", true, command)
+            delivery_detail: Some(format!(
+                "The message is queued: {}. Panetone delivers it when the target can take it. Do not send it again.",
+                waiting_reason(record)
+            )),
+            ..Self::new("queued", false, &record.command)
+        }
+    }
+
+    fn submitted(record: &StoredWorkflow) -> Self {
+        Self {
+            delivery_detail: stopped_a_turn(record).then(|| INTERRUPTED_DETAIL.into()),
+            ..Self::new("submitted", true, &record.command)
         }
     }
 
@@ -76,11 +71,10 @@ impl ServiceAck {
             accepted: true,
             delivery_state: delivery_state.into(),
             submitted,
-            delivery_detail: (delivery_state == "queued").then(|| QUEUED_DETAIL.into()),
+            delivery_detail: None,
             reply_pending: reply_detail.is_some() && (submitted || command.reply),
             reply_mode: reply_mode.into(),
             reply_detail: reply_detail.map(str::to_owned),
-            steering_acknowledged: None,
         }
     }
 
@@ -131,7 +125,7 @@ fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
     let is_notice = |record: &StoredWorkflow| {
         record.workflow.observed_source.harness == "external"
             && !record.command.reply
-            && !record.command.steer
+            && record.command.mode == SendMode::Idle
     };
     let notices = records.iter().filter(|record| is_notice(record)).count();
     let mut to_shorten = notices.saturating_sub(FULL_NOTICES);
@@ -173,11 +167,32 @@ fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
     )
 }
 
-/// Whether an outside sender marked a send urgent. Its posts in the target's
-/// channel are left to the outbox worker, since a stalled channel must not
-/// hold up the message.
+/// Whether a send must not wait for its posts in the target's channel, which
+/// can stall: one that stops the running turn, or an outside sender's for it.
 fn is_urgent(record: &StoredWorkflow) -> bool {
-    record.command.steer && record.workflow.observed_source.harness == "external"
+    match record.command.mode {
+        SendMode::Now => true,
+        SendMode::Steer => record.workflow.observed_source.harness == "external",
+        SendMode::Idle => false,
+    }
+}
+
+/// Why a queued send has not been delivered yet.
+fn waiting_reason(record: &StoredWorkflow) -> &str {
+    record
+        .workflow
+        .target_admission_receipt
+        .as_ref()
+        .and_then(|receipt| receipt.detail.as_deref())
+        .unwrap_or("the target is busy")
+}
+
+fn stopped_a_turn(record: &StoredWorkflow) -> bool {
+    record
+        .workflow
+        .target_admission_receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.interrupted)
 }
 
 /// A post to a target's channel about the delivery of one or more sends.
@@ -240,7 +255,6 @@ pub enum FaultPoint {
     AfterAuditCheckpoint,
     AfterAdmissionPrepared,
     AfterPromptEffect,
-    AfterSteeringEffect,
     AfterReceiptCheckpoint,
     AfterReturnPersist,
     AfterMirrorEffect,
@@ -302,8 +316,6 @@ pub enum ServiceError {
     },
     #[error("adapter operation became uncertain: {0}")]
     Adapter(String),
-    #[error("the target cannot take input now: {0}")]
-    TargetBlocked(String),
     #[error("terminal result does not match the persisted workflow identity")]
     TerminalIdentity,
     #[error("the workflow is missing or not awaiting this operation")]
@@ -338,37 +350,23 @@ enum ChannelBackend {
 }
 
 impl WaktermBackend {
-    async fn admit(
+    async fn send(
         &self,
         request_id: EffectId,
         binding: &AgentBinding,
         prompt: String,
-        return_final: bool,
-        timeout_ms: u64,
+        mode: SendMode,
+        return_final: Option<u64>,
     ) -> Result<crate::domain::AdmissionReceipt, ServiceError> {
         match self {
             Self::Fake(wakterm) => {
                 wakterm.wait_while_held(&binding.agent_id).await;
-                Ok(wakterm.admit(request_id, binding, prompt, return_final))
+                Ok(wakterm.send(request_id, binding, prompt, mode, return_final.is_some()))
             }
             Self::Real(wakterm) => wakterm
-                .admit(request_id, binding, &prompt, return_final, timeout_ms)
+                .send(request_id, binding, &prompt, mode, return_final)
                 .await
                 .map_err(|error| ServiceError::Adapter(error.to_string())),
-        }
-    }
-
-    async fn steer(&self, binding: &AgentBinding, prompt: String) -> Result<bool, ServiceError> {
-        match self {
-            Self::Fake(wakterm) => Ok(wakterm.steer(binding, prompt)),
-            Self::Real(wakterm) => wakterm
-                .steer(binding, &prompt)
-                .await
-                .map(|receipt| receipt.acknowledged())
-                .map_err(|error| match error {
-                    WaktermCliError::TargetBlocked(detail) => ServiceError::TargetBlocked(detail),
-                    error => ServiceError::Adapter(error.to_string()),
-                }),
         }
     }
 }
@@ -625,14 +623,14 @@ impl OfflineService {
                     .await;
             }
             WorkflowState::AwaitingTargetIdle => {
-                let ack = ServiceAck::queued(&record.command);
+                let ack = ServiceAck::queued(&record);
                 return persist_ack(&self.store, record, ack, now_ms).await;
             }
             WorkflowState::Submitted => {
                 let ack = match record.response.as_ref() {
                     Some(response) => serde_json::from_value::<ServiceAck>(response.clone())?
                         .restore_explanation(&record.command),
-                    None => ServiceAck::submitted(&record.command),
+                    None => ServiceAck::submitted(&record),
                 };
                 return self
                     .complete_submission(record, channel_destination(target)?, ack, now_ms)
@@ -786,7 +784,7 @@ impl OfflineService {
         let started = std::time::Instant::now();
         let admission = self
             .wakterm
-            .admit(batch_id, &target, prompt.clone(), false, 0)
+            .send(batch_id, &target, prompt.clone(), SendMode::Idle, None)
             .await;
         let now_ms = now_ms + i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let mut outcomes = Vec::new();
@@ -822,7 +820,7 @@ impl OfflineService {
             .unwrap_or_else(|| "no admission detail was provided".into());
         let post = match receipt.status {
             // Still queued, so there is nothing to say yet.
-            AdmissionStatus::Busy => None,
+            AdmissionStatus::Busy | AdmissionStatus::Blocked => None,
             AdmissionStatus::Accepted => Some(("submitted", ACCEPTED_DETAIL.to_owned())),
             _ if unconfirmed => Some(("submitted", UNCONFIRMED_DETAIL.to_owned())),
             status => Some((
@@ -854,7 +852,7 @@ impl OfflineService {
                 });
                 record.workflow.submitted_target = Some(target.clone());
                 transition(&self.store, &mut record, WorkflowState::Submitted, now_ms).await?;
-                let ack = ServiceAck::submitted(&record.command);
+                let ack = ServiceAck::submitted(&record);
                 self.open_owed_reply(&record, now_ms).await?;
                 outcomes.push((id, self.settle_submission(record, ack, now_ms).await));
                 continue;
@@ -864,9 +862,9 @@ impl OfflineService {
             record.updated_at_ms = now_ms;
             self.store.save_workflow(record.clone(), expected).await?;
             let outcome = match state {
-                WorkflowState::AwaitingTargetIdle => Ok(ServiceAck::queued(&record.command)),
+                WorkflowState::AwaitingTargetIdle => Ok(ServiceAck::queued(&record)),
                 WorkflowState::Submitted => {
-                    let ack = ServiceAck::submitted(&record.command);
+                    let ack = ServiceAck::submitted(&record);
                     self.open_owed_reply(&record, now_ms).await?;
                     self.settle_submission(record, ack, now_ms).await
                 }
@@ -918,22 +916,23 @@ impl OfflineService {
             &record.workflow.observed_source.harness,
             &target.harness,
         );
-        // Admitting and steering can take minutes, so what follows them is
-        // stamped with the time they answered, and a proof deadline gets its
-        // whole window.
+        // Delivery can take minutes, so what follows it is stamped with the
+        // time Wakterm answered, and a proof deadline gets its whole window.
         let started = std::time::Instant::now();
-        let answered_ms = || now_ms + i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let admission = self
             .wakterm
-            .admit(
+            .send(
                 record.workflow.target_effect_id,
                 &target,
                 prompt.clone(),
-                record.command.return_final,
-                record.command.timeout_ms,
+                record.command.mode,
+                record
+                    .command
+                    .return_final
+                    .then_some(record.command.timeout_ms),
             )
             .await;
-        let now_ms = answered_ms();
+        let now_ms = now_ms + i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         let receipt = match admission {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -957,75 +956,10 @@ impl OfflineService {
             }
         };
         self.faults.hit(FaultPoint::AfterPromptEffect)?;
-        // A target whose keyboard is held by a dialog cannot be steered; the
-        // request then waits in the busy queue like an unsteered one.
-        let steering = if receipt.status == AdmissionStatus::Busy && record.command.steer {
-            transition(
-                &self.store,
-                &mut record,
-                WorkflowState::Steering,
-                answered_ms(),
-            )
-            .await?;
-            match self.wakterm.steer(&target, prompt.clone()).await {
-                Err(ServiceError::TargetBlocked(_)) => None,
-                result => Some(result),
-            }
-        } else {
-            None
-        };
-        let now_ms = answered_ms();
-        if let Some(steering) = steering {
-            record.workflow.record_target_receipt(&receipt, &target)?;
-            let acknowledged = match steering {
-                Ok(acknowledged) => acknowledged,
-                Err(error) => {
-                    tracing::warn!(request = %record.command.id, %error, "steering became indeterminate");
-                    transition(
-                        &self.store,
-                        &mut record,
-                        WorkflowState::Indeterminate,
-                        now_ms,
-                    )
-                    .await?;
-                    self.post_target_status(
-                        &record,
-                        target_channel,
-                        "delivery-failed",
-                        &format!("STEERING INDETERMINATE: {error}"),
-                        now_ms,
-                    )
-                    .await?;
-                    return Err(error);
-                }
-            };
-            self.faults.hit(FaultPoint::AfterSteeringEffect)?;
-            if !acknowledged {
-                record.proof = Some(DeliveryProof {
-                    agent_id: target.agent_id.clone(),
-                    after_sequence,
-                    input_sha256: DeliveryProof::input_sha256(&prompt),
-                    tab_expanded_sha256: DeliveryProof::tab_expanded_sha256(&prompt),
-                    deadline_ms: now_ms + SEND_PROOF_WINDOW_MS,
-                    detail: "it was typed into the busy agent's turn, but the agent did not acknowledge it".into(),
-                    // Wakterm does not yet name a request on steered input.
-                    request_id: None,
-                });
-            }
-            record.workflow.submitted_target = Some(target);
-            let ack = ServiceAck::steered(acknowledged, &record.command);
-            record.response = Some(serde_json::to_value(&ack)?);
-            transition(&self.store, &mut record, WorkflowState::Submitted, now_ms).await?;
-            self.faults.hit(FaultPoint::AfterReceiptCheckpoint)?;
-            return self
-                .complete_submission(record, target_channel, ack, now_ms)
-                .await;
-        }
         let expected = record.workflow.state;
         // A prompt Wakterm wrote but could not see the agent start on may
         // still be taken, as when the agent starts just after Wakterm's
-        // confirmation window; it waits for the agent's input record like an
-        // unacknowledged steer.
+        // confirmation window; it waits for the agent's input record.
         if receipt.status == AdmissionStatus::Indeterminate && receipt.prompt_written == Some(true)
         {
             record.workflow.record_target_receipt(&receipt, &target)?;
@@ -1043,7 +977,7 @@ impl OfflineService {
             });
             record.workflow.submitted_target = Some(target);
             transition(&self.store, &mut record, WorkflowState::Submitted, now_ms).await?;
-            let ack = ServiceAck::submitted(&record.command);
+            let ack = ServiceAck::submitted(&record);
             return self
                 .complete_submission(record, target_channel, ack, now_ms)
                 .await;
@@ -1051,7 +985,7 @@ impl OfflineService {
         let state = record.workflow.apply_target_receipt(&receipt, &target)?;
         // A queued workflow can be retried and submitted as soon as it is saved,
         // so its acknowledgement is saved with it rather than after the status post.
-        let queued = ServiceAck::queued(&record.command);
+        let queued = ServiceAck::queued(&record);
         if state == WorkflowState::AwaitingTargetIdle {
             record.response = Some(serde_json::to_value(&queued)?);
         }
@@ -1065,7 +999,10 @@ impl OfflineService {
                         &record,
                         target_channel,
                         "queued",
-                        "target is busy; delivery is durably queued",
+                        &format!(
+                            "{}; it is delivered when the target can take it",
+                            waiting_reason(&record)
+                        ),
                         now_ms,
                     )
                     .await?;
@@ -1073,7 +1010,7 @@ impl OfflineService {
                 Ok(queued)
             }
             WorkflowState::Submitted => {
-                let ack = ServiceAck::submitted(&record.command);
+                let ack = ServiceAck::submitted(&record);
                 self.complete_submission(record, target_channel, ack, now_ms)
                     .await
             }
@@ -1107,29 +1044,22 @@ impl OfflineService {
         ack: ServiceAck,
         now_ms: i64,
     ) -> Result<ServiceAck, ServiceError> {
-        let (purpose, detail) = if ack.delivery_state == "steered" {
-            (
-                "steered",
-                if ack.steering_acknowledged == Some(true) {
-                    "active-turn steering submitted and observer acknowledged"
-                } else {
-                    "active-turn steering submitted without acknowledgement; waiting for the agent to record it"
-                },
-            )
-        } else if record.proof.is_some() {
-            ("submitted", UNCONFIRMED_DETAIL)
+        let detail = if record.proof.is_some() {
+            UNCONFIRMED_DETAIL
+        } else if stopped_a_turn(&record) {
+            INTERRUPTED_DETAIL
         } else {
-            ("submitted", ACCEPTED_DETAIL)
+            ACCEPTED_DETAIL
         };
         // A send that went straight in is confirmed only seconds after its
         // [pending] line, so its [submitted] line would add nothing; one that
-        // waited in the queue, was steered or is unconfirmed is still told.
+        // waited in the queue, stopped a turn or is unconfirmed is still told.
         let announced =
-            purpose != "submitted" || record.proof.is_some() || record.response.is_some();
+            record.proof.is_some() || record.response.is_some() || stopped_a_turn(&record);
         // Opened first, so an answer that comes during the post below counts.
         self.open_owed_reply(&record, now_ms).await?;
         if announced {
-            self.post_target_status(&record, target_channel, purpose, detail, now_ms)
+            self.post_target_status(&record, target_channel, "submitted", detail, now_ms)
                 .await?;
         }
         self.settle_submission(record, ack, now_ms).await
@@ -1173,7 +1103,7 @@ impl OfflineService {
     ) -> Result<ServiceAck, ServiceError> {
         record.response = Some(serde_json::to_value(&ack)?);
         if record.proof.is_some() {
-            // Settled by settle_steered_sends once the target records it.
+            // Settled by settle_unconfirmed_sends once the target records it.
             record.updated_at_ms = now_ms;
             self.store
                 .save_workflow(record, WorkflowState::Submitted)
@@ -1184,11 +1114,11 @@ impl OfflineService {
         Ok(ack)
     }
 
-    /// Settles sends steered into a busy target without acknowledgement. One
+    /// Settles sends that were written but not confirmed. One
     /// completes once the target records taking the message; if the deadline
     /// passes first, it becomes indeterminate and its sender is told the
     /// message may not have arrived.
-    pub async fn settle_steered_sends(&self, now_ms: i64) -> Result<usize, ServiceError> {
+    pub async fn settle_unconfirmed_sends(&self, now_ms: i64) -> Result<usize, ServiceError> {
         let mut settled = 0;
         for mut record in self.store.awaiting_send_proof().await? {
             let Some(proof) = record.proof.clone() else {
@@ -1231,10 +1161,11 @@ impl OfflineService {
         }
         let source = &record.workflow.observed_source;
         let id = EffectId::named(command.id, "unconfirmed-send-notice");
-        let notice = match self.wakterm.admit(id, source, text.clone(), false, 0).await {
-            Ok(receipt) if receipt.status == AdmissionStatus::Busy => {
-                self.wakterm.steer(source, text).await.map(|_| ())
-            }
+        let notice = match self
+            .wakterm
+            .send(id, source, text, SendMode::Steer, None)
+            .await
+        {
             Ok(receipt) if receipt.status == AdmissionStatus::Accepted => Ok(()),
             Ok(receipt) => Err(ServiceError::Adapter(format!(
                 "the sender was not prompted: {:?}",
@@ -1541,12 +1472,12 @@ impl OfflineService {
         self.faults.hit(FaultPoint::AfterCallbackPrepared)?;
         let receipt = match self
             .wakterm
-            .admit(
+            .send(
                 returned.agent.effect_id,
                 &returned.agent.source,
                 callback_envelope_from_value(&workflow, &returned),
-                false,
-                0,
+                SendMode::Idle,
+                None,
             )
             .await
         {
@@ -1644,7 +1575,7 @@ mod batch_tests {
             "command": {
                 "id": id, "source": "agent-job", "target": "loop",
                 "message": format!("Job {index} succeeded.\nLast output: {index} rows"),
-                "return_final": false, "steer": false, "reply": reply, "timeout_ms": 0,
+                "return_final": false, "mode": "idle", "reply": reply, "timeout_ms": 0,
             },
             "workflow": {
                 "id": id, "semantic_hash": "h", "source_route_id": route,

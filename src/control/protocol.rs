@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::domain::{SendCommand, WorkflowId};
+use crate::domain::{SendCommand, SendMode, WorkflowId};
 
 pub const CONTROL_SCHEMA: &str = "panetone.control.v1";
 
@@ -88,6 +88,10 @@ pub struct SendParams {
     pub return_final: bool,
     #[serde(default)]
     pub reply: bool,
+    /// When a busy target reads the message. Without it, `queue`, `urgent`
+    /// and whether the sender is outside Wakterm decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SendMode>,
     /// Wait for a busy target to become idle instead of steering its active
     /// turn.
     #[serde(default)]
@@ -167,7 +171,13 @@ impl SendParams {
             reply: self.reply || self.return_final,
             // An outside sender's messages are mostly notices, so they wait
             // for an idle target unless it marks one urgent.
-            steer: !self.queue && (self.sender.is_none() || self.urgent),
+            mode: self
+                .mode
+                .unwrap_or(if !self.queue && (self.sender.is_none() || self.urgent) {
+                    SendMode::Steer
+                } else {
+                    SendMode::Idle
+                }),
             timeout_ms: self.timeout_ms,
         }
     }

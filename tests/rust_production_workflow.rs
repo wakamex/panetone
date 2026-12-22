@@ -874,9 +874,8 @@ async fn cli_steer_uses_the_busy_turn_path_and_deduplicates_retries() {
         String::from_utf8_lossy(&first.stderr)
     );
     let ack: Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(ack["result"]["delivery_state"], "steered");
+    assert_eq!(ack["result"]["delivery_state"], "submitted");
     assert_eq!(ack["result"]["submitted"], true);
-    assert_eq!(ack["result"]["steering_acknowledged"], true);
     assert_eq!(
         fs::read_to_string(&admitted_prompt).unwrap(),
         fs::read_to_string(&steered_prompt).unwrap()
@@ -891,7 +890,7 @@ async fn cli_steer_uses_the_busy_turn_path_and_deduplicates_retries() {
     assert!(duplicate.status.success());
     let duplicate_ack: Value = serde_json::from_slice(&duplicate.stdout).unwrap();
     assert_eq!(duplicate_ack["result"], ack["result"]);
-    assert_eq!(telegram.sent_messages().len(), 2);
+    assert_eq!(telegram.sent_messages().len(), 1);
     daemon.stop();
 }
 
@@ -969,7 +968,11 @@ async fn an_urgent_external_send_enters_the_active_turn() {
 
     assert_eq!(send(&[], "fuel is low"), "queued");
     assert!(!steered_prompt.exists());
-    assert_eq!(send(&["--urgent"], "under attack"), "steered");
+    assert_eq!(send(&["--mode", "idle"], "job is done"), "queued");
+    assert!(!steered_prompt.exists());
+    assert_eq!(send(&["--urgent"], "injured"), "submitted");
+    assert!(steered("injured"));
+    assert_eq!(send(&["--mode", "steer"], "under attack"), "submitted");
     assert!(steered("under attack") && steered("From: ghost-alarm (external)"));
 
     // While a dialog or a draft holds the keyboard it waits, and it still
@@ -984,11 +987,10 @@ async fn an_urgent_external_send_enters_the_active_turn() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     // The posts it did not wait for still reach the target's topic.
-    while !telegram
-        .sent_messages()
-        .iter()
-        .any(|sent| sent.to_string().contains("[steered] ghost-alarm -> target"))
-    {
+    while !telegram.sent_messages().iter().any(|sent| {
+        sent.to_string()
+            .contains("[submitted] ghost-alarm -> target")
+    }) {
         assert!(std::time::Instant::now() < deadline, "never posted");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
