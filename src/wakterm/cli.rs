@@ -103,16 +103,6 @@ pub struct SteeringReceipt {
     /// target's keyboard (reason `input_blocked`).
     #[serde(default)]
     refusal: Option<SteeringRefusal>,
-    /// Whether Wakterm had the target read the message at once, when asked to.
-    #[serde(default)]
-    pub send_now: Option<SendNow>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct SendNow {
-    pub pressed: bool,
-    /// Why the target reads the message only after its current tool calls.
-    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -723,27 +713,19 @@ impl WaktermCli {
         Ok(wire.receipt)
     }
 
-    /// Types a message into a busy target's active turn. With `now`, the
-    /// target reads it at once instead of after its current tool calls, where
-    /// Wakterm and the target's harness can do that.
     pub async fn steer(
         &self,
         binding: &AgentBinding,
         prompt: &str,
-        now: bool,
     ) -> Result<SteeringReceipt, WaktermCliError> {
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(WaktermCliError::InputTooLarge(MAX_PROMPT_BYTES));
         }
-        let capabilities = self.capabilities().await?;
-        let mut args = vec!["agent", "send", binding.agent_id.as_str()];
-        if now && capabilities.capabilities.contains("agent_send_now.v1") {
-            args.push("--now");
-        }
+        self.capabilities().await?;
         let _writing = self.pane_write(binding).await;
         let output = self
             .run_command(
-                &args,
+                &["agent", "send", binding.agent_id.as_str()],
                 Some(prompt.as_bytes()),
                 true,
                 self.deadline + STEER_ACK_WINDOW,

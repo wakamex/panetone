@@ -358,24 +358,13 @@ impl WaktermBackend {
         }
     }
 
-    async fn steer(
-        &self,
-        binding: &AgentBinding,
-        prompt: String,
-        now: bool,
-    ) -> Result<bool, ServiceError> {
+    async fn steer(&self, binding: &AgentBinding, prompt: String) -> Result<bool, ServiceError> {
         match self {
             Self::Fake(wakterm) => Ok(wakterm.steer(binding, prompt)),
             Self::Real(wakterm) => wakterm
-                .steer(binding, &prompt, now)
+                .steer(binding, &prompt)
                 .await
-                .map(|receipt| {
-                    if let Some(send_now) = receipt.send_now.as_ref().filter(|sent| !sent.pressed) {
-                        let detail = send_now.detail.as_deref().unwrap_or("no reason given");
-                        tracing::warn!(agent = %binding.agent_id, detail, "an urgent message waits for the running tool calls");
-                    }
-                    receipt.acknowledged()
-                })
+                .map(|receipt| receipt.acknowledged())
                 .map_err(|error| match error {
                     WaktermCliError::TargetBlocked(detail) => ServiceError::TargetBlocked(detail),
                     error => ServiceError::Adapter(error.to_string()),
@@ -978,11 +967,7 @@ impl OfflineService {
                 answered_ms(),
             )
             .await?;
-            match self
-                .wakterm
-                .steer(&target, prompt.clone(), is_urgent(&record))
-                .await
-            {
+            match self.wakterm.steer(&target, prompt.clone()).await {
                 Err(ServiceError::TargetBlocked(_)) => None,
                 result => Some(result),
             }
@@ -1248,7 +1233,7 @@ impl OfflineService {
         let id = EffectId::named(command.id, "unconfirmed-send-notice");
         let notice = match self.wakterm.admit(id, source, text.clone(), false, 0).await {
             Ok(receipt) if receipt.status == AdmissionStatus::Busy => {
-                self.wakterm.steer(source, text, false).await.map(|_| ())
+                self.wakterm.steer(source, text).await.map(|_| ())
             }
             Ok(receipt) if receipt.status == AdmissionStatus::Accepted => Ok(()),
             Ok(receipt) => Err(ServiceError::Adapter(format!(

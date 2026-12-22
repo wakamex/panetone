@@ -1383,8 +1383,7 @@ impl ProductionService {
                     AdmissionStatus::Accepted => "delivered",
                     // A member that started a turn since the snapshot waits too.
                     AdmissionStatus::Busy if member => continue,
-                    AdmissionStatus::Busy => match self.wakterm.steer(&binding, &text, false).await
-                    {
+                    AdmissionStatus::Busy => match self.wakterm.steer(&binding, &text).await {
                         Ok(_) => "delivered",
                         // Nothing was written; the next pass offers it again.
                         Err(WaktermCliError::TargetBlocked(_)) => continue,
@@ -1996,7 +1995,7 @@ impl ProductionService {
                         .await
                         .map_err(error_string)?;
                     saved_as = "steering";
-                    let steering = match self.wakterm.steer(&binding, &item.body, false).await {
+                    let steering = match self.wakterm.steer(&binding, &item.body).await {
                         Ok(steering) => steering,
                         // Nothing was written; a later pass retries.
                         Err(WaktermCliError::TargetBlocked(detail)) => {
