@@ -1513,8 +1513,33 @@ impl ProductionService {
         }
         let live = self.live_routes().await.map_err(error_string)?;
         let mut done = 0;
+        // One text that answers several requests of one sender goes out once.
+        let mut replies = Vec::<Vec<(ReplyMessage, ReplyDebt)>>::new();
         for message in messages {
-            done += usize::from(self.send_reply(&live, message).await?);
+            let request_id = message.request_id.ok_or("a reply names no request")?;
+            let Some(debt) = self
+                .store
+                .reply_debt(request_id)
+                .await
+                .map_err(error_string)?
+            else {
+                self.store
+                    .set_reply_message_state(message.id, "failed".into())
+                    .await
+                    .map_err(error_string)?;
+                done += 1;
+                continue;
+            };
+            match replies
+                .iter_mut()
+                .find(|reply| same_reply(&reply[0], &message, &debt))
+            {
+                Some(reply) => reply.push((message, debt)),
+                None => replies.push(vec![(message, debt)]),
+            }
+        }
+        for reply in replies {
+            done += usize::from(self.send_reply(&live, &reply).await?);
         }
         let mut agents = BTreeMap::<String, Vec<ReplyDebt>>::new();
         // A debt whose agent said, with a progress update, that it is still
@@ -1532,26 +1557,14 @@ impl ProductionService {
         Ok(done)
     }
 
-    /// Sends one tagged reply to its sender as a cross-agent message. Returns
-    /// whether it left the pending state.
+    /// Sends one tagged reply, with every request it answers, to their sender
+    /// as a cross-agent message. Returns whether it left the pending state.
     async fn send_reply(
         &self,
         live: &LiveRouteSnapshot,
-        message: ReplyMessage,
+        reply: &[(ReplyMessage, ReplyDebt)],
     ) -> Result<bool, String> {
-        let request_id = message.request_id.ok_or("a reply names no request")?;
-        let Some(debt) = self
-            .store
-            .reply_debt(request_id)
-            .await
-            .map_err(error_string)?
-        else {
-            self.store
-                .set_reply_message_state(message.id, "failed".into())
-                .await
-                .map_err(error_string)?;
-            return Ok(true);
-        };
+        let (message, debt) = reply.first().ok_or("a reply answers no request")?;
         let routes = (
             self.store
                 .get_route(message.route_id)
@@ -1578,11 +1591,6 @@ impl ProductionService {
             // The sender is not running; the reply waits for it.
             return Ok(false);
         };
-        let heading = if message.kind == "final" {
-            "Reply to your request"
-        } else {
-            "Progress on your request"
-        };
         // Each new attempt is a new request, since a failed one stays failed.
         let id = match message.attempts {
             0 => message.id.as_uuid(),
@@ -1595,10 +1603,7 @@ impl ProductionService {
             id: WorkflowId::new(id),
             source: debt.target.clone(),
             target: debt.source.clone(),
-            message: format!(
-                "{heading} {} (\"{}\"):\n\n{}",
-                debt.request_id, debt.summary, message.body
-            ),
+            message: reply_text(message, reply.iter().map(|(_, debt)| debt)),
             return_final: false,
             steer: true,
             reply: false,
@@ -1622,10 +1627,12 @@ impl ProductionService {
             // sender was not prompted; try again.
             Err(ServiceError::AuditFailed(error)) if message.attempts < REPLY_ATTEMPTS => {
                 tracing::warn!(error = %error, request = %debt.request_id, attempt = message.attempts + 1, "reply will be retried");
-                self.store
-                    .count_reply_attempt(message.id)
-                    .await
-                    .map_err(error_string)?;
+                for (message, _) in reply {
+                    self.store
+                        .count_reply_attempt(message.id)
+                        .await
+                        .map_err(error_string)?;
+                }
                 return Ok(false);
             }
             Err(error) => {
@@ -1633,10 +1640,14 @@ impl ProductionService {
                 "failed"
             }
         };
-        self.store
-            .set_reply_message_state(message.id, state.into())
-            .await
-            .map_err(error_string)?;
+        // The first message names the send, so it is settled last: a restart
+        // in between repeats the same send, which delivers nothing twice.
+        for (message, _) in reply.iter().rev() {
+            self.store
+                .set_reply_message_state(message.id, state.into())
+                .await
+                .map_err(error_string)?;
+        }
         Ok(true)
     }
 
@@ -4149,8 +4160,52 @@ fn telegram_route(title: String, topic_id: i64) -> Route {
     }
 }
 
-/// The text of a reminder: every reply an agent owes, any tags that matched
-/// nothing, and how to answer.
+/// Whether a message carries the same text to the same sender as a reply, as
+/// when one message holds the tags of several requests.
+fn same_reply(
+    (first, first_debt): &(ReplyMessage, ReplyDebt),
+    message: &ReplyMessage,
+    debt: &ReplyDebt,
+) -> bool {
+    first.agent_id == message.agent_id
+        && first.route_id == message.route_id
+        && first.kind == message.kind
+        && first.created_at_ms == message.created_at_ms
+        && first.attempts == message.attempts
+        && first.body == message.body
+        && first_debt.source == debt.source
+        && first_debt.source_route_id == debt.source_route_id
+        && first_debt.source_agent.agent_id == debt.source_agent.agent_id
+}
+
+/// The cross-agent message that carries a reply: the requests it answers,
+/// then its text.
+fn reply_text<'a>(
+    message: &ReplyMessage,
+    debts: impl ExactSizeIterator<Item = &'a ReplyDebt>,
+) -> String {
+    let heading = if message.kind == "final" {
+        "Reply to your request"
+    } else {
+        "Progress on your request"
+    };
+    let several = debts.len() > 1;
+    let requests = debts
+        .map(|debt| format!("{} (\"{}\")", debt.request_id, debt.summary))
+        .collect::<Vec<_>>();
+    if several {
+        format!(
+            "{heading}s:\n- {}\n\n{}",
+            requests.join("\n- "),
+            message.body
+        )
+    } else {
+        format!("{heading} {}:\n\n{}", requests.concat(), message.body)
+    }
+}
+
+/// The text of a reminder: every reply an agent owes, any tags that could not
+/// be used, and how to answer.
 fn reminder_body(owed: &[ReplyDebt], invalid: &[ReplyMessage]) -> String {
     let mut body = String::from("[Panetone reply reminder]\nYou owe a reply to:\n");
     for debt in owed {
@@ -5969,28 +6024,26 @@ fi
         store.save_route(worker.clone(), 1).await.unwrap();
         store.initialize_event_cursor(100).await.unwrap();
         let request_id = WorkflowId::new(Uuid::from_u128(0x1a2b_3c4d_u128 << 96));
-        store
-            .open_reply_debt(ReplyDebt {
-                request_id,
-                source: "asker".into(),
-                source_route_id: asker.id,
-                source_agent: AgentBinding {
-                    agent_id: "agent-asker".into(),
-                    incarnation_id: "inc-asker".into(),
-                    harness: "claude".into(),
-                    pane_id: Some(1),
-                },
-                target: "worker".into(),
-                target_route_id: worker.id,
-                target_agent_id: "agent-worker".into(),
-                summary: "run the trials".into(),
-                after_sequence: 0,
-                created_at_ms: 1,
-                state: "open".into(),
-                deferred_until_ms: None,
-            })
-            .await
-            .unwrap();
+        let debt = ReplyDebt {
+            request_id,
+            source: "asker".into(),
+            source_route_id: asker.id,
+            source_agent: AgentBinding {
+                agent_id: "agent-asker".into(),
+                incarnation_id: "inc-asker".into(),
+                harness: "claude".into(),
+                pane_id: Some(1),
+            },
+            target: "worker".into(),
+            target_route_id: worker.id,
+            target_agent_id: "agent-worker".into(),
+            summary: "run the trials".into(),
+            after_sequence: 0,
+            created_at_ms: 1,
+            state: "open".into(),
+            deferred_until_ms: None,
+        };
+        store.open_reply_debt(debt.clone()).await.unwrap();
         let workflows = Arc::new(OfflineService::new(
             store.clone(),
             FakeWakterm::new(current_contract()),
@@ -6123,7 +6176,7 @@ fi
                         serde_json::json!({"outcome": "completed"}),
                     ),
                 ],
-                agents,
+                agents.clone(),
                 3,
             )
             .await
@@ -6142,6 +6195,65 @@ fi
             "Reply to your request {request_id} (\"run the trials\"):\n\nAll 23 trials passed."
         )));
         assert!(store.open_reply_debts().await.unwrap().is_empty());
+        assert_eq!(service.replies_once().await.unwrap(), 0);
+
+        // One text under the tags of several requests goes out once, naming
+        // them all, and a tag with no text is not sent.
+        let several = [0x2a_u128, 0x3a, 0x4a].map(|id| WorkflowId::new(Uuid::from_u128(id << 120)));
+        for (id, summary) in several.iter().zip(["build it", "test it", "ship it"]) {
+            store
+                .open_reply_debt(ReplyDebt {
+                    request_id: *id,
+                    summary: summary.into(),
+                    ..debt.clone()
+                })
+                .await
+                .unwrap();
+        }
+        let tag = |id: &WorkflowId| format!("[panetone:reply {}]", &id.to_string()[..8]);
+        store
+            .ingest_agent_events(
+                107,
+                109,
+                vec![
+                    event(
+                        108,
+                        "assistant_message",
+                        "turn-4",
+                        serde_json::json!({"text": tag(&several[2])}),
+                    ),
+                    event(
+                        109,
+                        "assistant_message",
+                        "turn-4",
+                        serde_json::json!({"text": format!(
+                            "{}\n{}\n\nBuilt and tested.",
+                            tag(&several[0]),
+                            tag(&several[1])
+                        )}),
+                    ),
+                ],
+                agents,
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.replies_once().await.unwrap(), 1);
+        let calls = workflows.wakterm().calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].prompt.contains(&format!(
+            "Reply to your requests:\n- {} (\"build it\")\n- {} (\"test it\")\n\nBuilt and tested.",
+            several[0], several[1]
+        )));
+        let owed = store.open_reply_debts().await.unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].request_id, several[2]);
+        let unused = store
+            .unreported_reply_tags("agent-worker".into())
+            .await
+            .unwrap();
+        assert_eq!(unused.len(), 1);
+        assert!(unused[0].body.contains("came with no text"));
         assert_eq!(service.replies_once().await.unwrap(), 0);
         drop(service);
         drop(workflows);

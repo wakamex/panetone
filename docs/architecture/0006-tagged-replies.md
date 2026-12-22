@@ -27,11 +27,11 @@ The target writes its answer as normal output and puts `[panetone:reply]` on its
 
 `[panetone:progress]` or `[panetone:progress ID]` delivers the message as an update and keeps the debt open.
 
-One message can answer several requests: with more than one tag, each tag takes the text since the previous tag, and the last also takes any text after it.
+One message can answer several requests. Tags with no text between them share one text, and when all of a message's tags are together, that is the whole message. Otherwise each tag takes the text since the previous tags, and the last also takes any text after it; in a message that opens with a tag, each takes the text after it. One text that answers several requests of the same sender is delivered once, naming them all.
 
 The reply reaches the sender as a cross-agent message from the target, opening with the request ID and the first line of the request, so a sender that asked several agents, or whose context was compacted, knows what the answer is for. It is delivered like any other send: into the sender's active turn when it is busy, or as a new turn.
 
-A tag that names no open debt, or a bare tag while several are open, delivers nothing; the next reminder reports it.
+A tag that names no open debt, a bare tag while several are open, or a tag with no text to send delivers nothing and settles nothing; the next reminder reports it.
 
 ### Visibility
 

@@ -70,7 +70,7 @@ impl ReplyDebt {
     }
 }
 
-/// A tagged message on its way to the sender, or a tag that matched no debt.
+/// A tagged message on its way to the sender, or a tag that could not be used.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReplyMessage {
     pub id: EffectId,
@@ -79,7 +79,7 @@ pub struct ReplyMessage {
     pub kind: String,
     pub agent_id: String,
     pub route_id: RouteId,
-    /// The message without its tag, or for an invalid tag why it matched nothing.
+    /// The message without its tag, or for an invalid tag why it was not used.
     pub body: String,
     pub created_at_ms: i64,
     /// `pending`, then `sent` or `failed`; an invalid tag becomes `reported`.
@@ -258,9 +258,10 @@ fn parse_deferral(words: &[&str]) -> Option<Deferral> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Tagged {
     /// Each tag with the request ID or prefix it names and the text it
-    /// answers. One tag answers with the whole message. With several, each
-    /// takes the text since the previous tag, and the last also takes any
-    /// text after it.
+    /// answers. Tags with no text between them share one text, and when all
+    /// tags are together that is the whole message. Otherwise each takes the
+    /// text since the previous tags, and the last also takes any text after
+    /// it; in a message that opens with a tag, each takes the text after it.
     pub sections: Vec<(TagKind, Option<String>, String)>,
     /// The message without its tag lines, as shown in the agent's chat.
     pub clean: String,
@@ -325,25 +326,44 @@ pub(super) fn find_tags(body: &str) -> Option<Tagged> {
     while clean.contains("\n\n\n") {
         clean = clean.replace("\n\n\n", "\n\n");
     }
-    let sections = if tags.len() == 1 {
-        tags.into_iter()
-            .map(|(kind, id)| (kind, id, clean.clone()))
-            .collect()
-    } else {
-        let count = tags.len();
-        tags.into_iter()
-            .enumerate()
-            .map(|(index, (kind, id))| {
-                let start = if index == 0 { 0 } else { boundaries[index - 1] };
-                let end = if index + 1 == count {
-                    retained.len()
+    // Tags with no text between them, and where each such group sits.
+    let mut groups: Vec<(usize, Vec<_>)> = Vec::new();
+    for (tag, boundary) in tags.into_iter().zip(boundaries) {
+        match groups.last_mut() {
+            Some((start, group)) if text(&retained[*start..boundary]).is_empty() => {
+                group.push(tag);
+            }
+            _ => groups.push((boundary, vec![tag])),
+        }
+    }
+    let starts = groups.iter().map(|(start, _)| *start).collect::<Vec<_>>();
+    let last = starts.len() - 1;
+    let tags_lead = last > 0 && text(&retained[..starts[0]]).is_empty();
+    let sections = groups
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, (start, group))| {
+            let before = if index == 0 { 0 } else { starts[index - 1] };
+            let after = starts.get(index + 1).copied().unwrap_or(retained.len());
+            let section = if last == 0 {
+                clean.clone()
+            } else if tags_lead {
+                let following = text(&retained[start..after]);
+                if following.is_empty() {
+                    text(&retained[before..start])
                 } else {
-                    boundaries[index]
-                };
-                (kind, id, text(&retained[start..end]))
-            })
-            .collect()
-    };
+                    following
+                }
+            } else if index == last {
+                text(&retained[before..])
+            } else {
+                text(&retained[before..start])
+            };
+            group
+                .into_iter()
+                .map(move |(kind, id)| (kind, id, section.clone()))
+        })
+        .collect();
     Some(Tagged { sections, clean })
 }
 
@@ -390,6 +410,13 @@ pub(super) fn record_tag(
         .filter(|debt| named.is_none_or(|named| debt.request_id.to_string().starts_with(named)))
         .collect::<Vec<_>>();
     let (debt, error) = match (matching.as_slice(), named) {
+        ([debt], _) if body.is_empty() => (
+            None,
+            Some(format!(
+                "the tag for request {} came with no text to send; write the answer in the same message as the tag",
+                &debt.request_id.to_string()[..8]
+            )),
+        ),
         ([debt], _) => (Some(*debt), None),
         ([], Some(named)) => (
             None,
@@ -806,5 +833,49 @@ mod tests {
             tagged.clean,
             "It shipped as gs_update.\n\nThe same answer covers your follow-up."
         );
+    }
+
+    #[test]
+    fn tags_without_text_between_them_share_one_text() {
+        let sections = |body: &str| {
+            find_tags(body)
+                .unwrap()
+                .sections
+                .into_iter()
+                .map(|(_, id, text)| format!("{}={text}", id.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        for (body, expected) in [
+            // Together at the top, at the end, or in the middle.
+            (
+                "[panetone:reply a]\n[panetone:reply b]\n\nAll done.",
+                vec!["a=All done.", "b=All done."],
+            ),
+            (
+                "All done.\n\n[panetone:reply a]\n\n[panetone:reply b]",
+                vec!["a=All done.", "b=All done."],
+            ),
+            (
+                "All\n[panetone:reply a]\n[panetone:reply b]\ndone.",
+                vec!["a=All\ndone.", "b=All\ndone."],
+            ),
+            // A group after its text, then another tag after its own.
+            (
+                "One.\n[panetone:reply a]\n[panetone:reply b]\nTwo.\n[panetone:reply c]",
+                vec!["a=One.", "b=One.", "c=Two."],
+            ),
+            // Tags written as headings take the text after them.
+            (
+                "[panetone:reply a]\nOne.\n[panetone:reply b]\nTwo.",
+                vec!["a=One.", "b=Two."],
+            ),
+            // Around one text, both answer with it.
+            (
+                "[panetone:reply a]\nOne.\n[panetone:reply b]",
+                vec!["a=One.", "b=One."],
+            ),
+        ] {
+            assert_eq!(sections(body), expected, "{body:?}");
+        }
     }
 }
