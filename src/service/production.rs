@@ -2885,6 +2885,47 @@ impl ProductionService {
         }
     }
 
+    /// One send's whole message, by its request ID or the start of it.
+    async fn handle_request_show(&self, id: Uuid, prefix: &str) -> ControlResponse {
+        let prefix = prefix.to_ascii_lowercase();
+        if prefix.len() < 8
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return error_response(
+                id,
+                "invalid_params",
+                "request.show requires a request ID or at least its first eight characters",
+                None,
+            );
+        }
+        let found = match self.store.workflows_by_prefix(prefix).await {
+            Ok(found) => found,
+            Err(error) => return internal(id, error),
+        };
+        match found.as_slice() {
+            [record] => success_response(
+                id,
+                json!({
+                    "request_id": record.command.id,
+                    "from": record.command.source,
+                    "to": record.command.target,
+                    "state": record.workflow.state,
+                    "created_at_ms": record.created_at_ms,
+                    "message": record.command.message,
+                }),
+            ),
+            [] => error_response(id, "request_not_found", "no request has that ID", None),
+            _ => error_response(
+                id,
+                "request_ambiguous",
+                "several requests start with that ID; give more of it",
+                None,
+            ),
+        }
+    }
+
     async fn status_response(&self, id: Uuid) -> ControlResponse {
         let now = now_ms();
         let replies_owed = match self.store.open_reply_debts().await {
@@ -3990,6 +4031,11 @@ impl ControlHandler for ProductionService {
                         None,
                     ),
                 },
+                "request.show" => {
+                    let prefix = request.params.get("request_id").and_then(|id| id.as_str());
+                    self.handle_request_show(request.id, prefix.unwrap_or_default())
+                        .await
+                }
                 "send" => match serde_json::from_value::<SendParams>(request.params.clone()) {
                     Ok(params) => self.handle_send(request, params).await,
                     Err(error) => invalid(request.id, error),
@@ -8205,6 +8251,32 @@ fi
                 .state,
             WorkflowState::Completed
         );
+        let told_success = workflows
+            .channels()
+            .calls()
+            .into_iter()
+            .filter(|call| call.destination == "12" && call.body.starts_with("[submitted]"))
+            .map(|call| call.body)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            told_success,
+            ["[submitted] 2 queued messages -> success\nprompt accepted by Wakterm"]
+        );
+        let shown = service
+            .handle_request_show(Uuid::nil(), &later_id.to_string())
+            .await;
+        assert_eq!(shown.result.unwrap()["message"], "request 905");
+        // The test's IDs share their first eight characters.
+        let shown = service.handle_request_show(Uuid::nil(), "00000000").await;
+        assert_eq!(shown.error.unwrap().code, "request_ambiguous");
+        for (id, code) in [
+            ("ffffffff", "request_not_found"),
+            ("0000", "invalid_params"),
+            ("00000000%", "invalid_params"),
+        ] {
+            let shown = service.handle_request_show(Uuid::nil(), id).await;
+            assert_eq!(shown.error.unwrap().code, code, "{id}");
+        }
         let to_success = workflows
             .wakterm()
             .calls()

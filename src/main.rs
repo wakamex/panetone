@@ -40,6 +40,8 @@ enum Command {
     Status(StatusArgs),
     /// Withdraw a request's reply, so its target is no longer reminded.
     Cancel(CancelArgs),
+    /// Print the whole message of a request
+    Show(ShowArgs),
     /// Post a service's notice to a route's private channel, without an agent.
     Notify(NotifyArgs),
     /// Send a route a message as its owner, as if typed in its private channel.
@@ -186,6 +188,14 @@ struct ChatArgs {
 struct CancelArgs {
     /// The request ID of the send that asked for a reply.
     request_id: Uuid,
+    #[command(flatten)]
+    control: ControlSocketArgs,
+}
+
+#[derive(Args)]
+struct ShowArgs {
+    /// The request ID, or at least its first eight characters.
+    request_id: String,
     #[command(flatten)]
     control: ControlSocketArgs,
 }
@@ -399,6 +409,7 @@ async fn main() -> Result<()> {
         Command::Send(args) => run_send(args).await,
         Command::Status(args) => run_status(args).await,
         Command::Cancel(args) => run_cancel(args).await,
+        Command::Show(args) => run_show(args).await,
         Command::Notify(args) => run_notify(args).await,
         Command::Say(args) => run_say(args).await,
         Command::Answer(args) => run_answer(args).await,
@@ -1296,6 +1307,34 @@ async fn run_cancel(args: CancelArgs) -> Result<()> {
     } else {
         bail!("cancel was rejected")
     }
+}
+
+async fn run_show(args: ShowArgs) -> Result<()> {
+    let socket = control_socket(args.control.socket)?;
+    let response = request(
+        &socket,
+        &ControlRequest {
+            schema: CONTROL_SCHEMA.into(),
+            id: Uuid::new_v4(),
+            method: "request.show".into(),
+            params: json!({"request_id": args.request_id}),
+        },
+    )
+    .await?;
+    if !response.ok {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+        bail!("the request could not be shown")
+    }
+    let result = response.result.unwrap_or_default();
+    let field = |name: &str| result[name].as_str().unwrap_or_default();
+    println!(
+        "From: {}\nTo: {}\nRequest ID: {}\n\n{}",
+        field("from"),
+        field("to"),
+        field("request_id"),
+        field("message")
+    );
+    Ok(())
 }
 
 /// The message argument, or standard input when it is omitted.

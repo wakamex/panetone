@@ -7,8 +7,8 @@ use thiserror::Error;
 use crate::channels::{RealChannels, RecordingChannels};
 use crate::domain::{
     AdmissionStatus, AgentBinding, CallbackDelivery, ChannelBinding, ChannelKind, DeliveryState,
-    EffectId, OutboxItem, OutboxState, Route, SendCommand, WorkflowId, WorkflowState,
-    signal_group_account,
+    EffectId, OutboxItem, OutboxState, Route, RouteId, SendCommand, WorkflowId, WorkflowState,
+    signal_group_account, strip_invisible,
 };
 use crate::store::{
     ClaimResult, DeliveryProof, DestinationDelivery, ReplyDebt, ReturnDelivery, StoreError,
@@ -26,6 +26,9 @@ use crate::wakterm::{
     ContractError, EventRead, FakeWakterm, TerminalResult, WaktermCli, WaktermCliError,
 };
 
+const ACCEPTED_DETAIL: &str = "prompt accepted by Wakterm";
+const UNCONFIRMED_DETAIL: &str =
+    "prompt written but not confirmed; waiting for the agent to record it";
 const QUEUED_DETAIL: &str = "The target is busy, so the message is queued and Panetone delivers it when the target is idle. Do not send it again.";
 const STEERED_DETAIL: &str =
     "The target was busy, so the message was delivered into its active turn.";
@@ -114,6 +117,87 @@ pub(crate) fn request_status(body: &str) -> Option<(&str, uuid::Uuid)> {
         return None;
     }
     Some((state, uuid::Uuid::parse_str(request_id).ok()?))
+}
+
+/// How many notices from outside senders one prompt carries in full; the ones
+/// before them are shortened to a line each.
+const FULL_NOTICES: usize = 10;
+
+/// The prompt that carries several queued messages, oldest first. When many
+/// notices from outside senders waited, such as job results during a long
+/// turn, all but the newest are one line each. Messages from other agents and
+/// messages that ask for a reply are always whole.
+fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
+    let is_notice = |record: &StoredWorkflow| {
+        record.workflow.observed_source.harness == "external" && !record.command.reply
+    };
+    let notices = records.iter().filter(|record| is_notice(record)).count();
+    let mut to_shorten = notices.saturating_sub(FULL_NOTICES);
+    let mut lines = Vec::new();
+    let mut whole = Vec::new();
+    for record in records {
+        if to_shorten > 0 && is_notice(record) {
+            to_shorten -= 1;
+            let time = chrono::DateTime::from_timestamp_millis(record.created_at_ms)
+                .map(|time| {
+                    time.with_timezone(&chrono::Local)
+                        .format("%b %-d %-I:%M %p")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {time}, {}, {}: {}",
+                &record.command.id.to_string()[..8],
+                record.command.source,
+                request_summary(&strip_invisible(&record.command.message))
+            ));
+        } else {
+            whole.push(FakeWakterm::envelope(
+                &record.command,
+                &record.workflow.observed_source.harness,
+                target_harness,
+            ));
+        }
+    }
+    let count = records.len();
+    let whole = whole.join("\n\n");
+    if lines.is_empty() {
+        return format!("{count} messages arrived while you were busy, oldest first:\n\n{whole}");
+    }
+    format!(
+        "{count} messages arrived while you were busy.\n\nThe {} oldest notices, shortened to the first line of each; `panetone show ID` prints one whole:\n{}\n\nThe others, whole, oldest first:\n\n{whole}",
+        lines.len(),
+        lines.join("\n")
+    )
+}
+
+/// A post to a target's channel about the delivery of one or more sends.
+struct StatusPost {
+    /// The send the post is stored under.
+    workflow_id: WorkflowId,
+    id: EffectId,
+    route_id: RouteId,
+    sender_harness: Option<String>,
+    source_agent: Option<AgentBinding>,
+    body: String,
+}
+
+/// The one post about several sends delivered, or not, in one prompt. It
+/// names no agent, so readers of the feed show it as a notice.
+fn batch_status(records: &[StoredWorkflow], purpose: &str, detail: &str) -> StatusPost {
+    let first = &records[0];
+    StatusPost {
+        workflow_id: first.command.id,
+        id: EffectId::named(first.command.id, &format!("target-batch-{purpose}")),
+        route_id: first.workflow.target_route_id,
+        sender_harness: None,
+        source_agent: None,
+        body: format!(
+            "[{purpose}] {} queued messages -> {}\n{detail}",
+            records.len(),
+            first.command.target
+        ),
+    }
 }
 
 pub fn request_summary(message: &str) -> String {
@@ -627,7 +711,8 @@ impl OfflineService {
     /// oldest first, so the agent reads everything that waited and answers
     /// once instead of taking a turn for each. Each send keeps its own record:
     /// Wakterm's receipt for the combined prompt is recorded on each under its
-    /// own request ID. Returns each send's outcome, in order.
+    /// own request ID, and the target's channel gets one post about them all.
+    /// Returns each send's outcome, in order.
     pub async fn retry_busy_batch(
         &self,
         workflow_ids: &[WorkflowId],
@@ -668,19 +753,7 @@ impl OfflineService {
             .await?
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
-        let prompt = format!(
-            "{} messages arrived while you were busy, oldest first:\n\n{}",
-            records.len(),
-            records
-                .iter()
-                .map(|record| FakeWakterm::envelope(
-                    &record.command,
-                    &record.workflow.observed_source.harness,
-                    &target.harness,
-                ))
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        );
+        let prompt = batch_prompt(&records, &target.harness);
         let namespace = uuid::Uuid::new_v5(
             &uuid::Uuid::NAMESPACE_URL,
             b"https://panetone.dev/busy-batch/v1",
@@ -705,6 +778,8 @@ impl OfflineService {
             Ok(receipt) => receipt,
             Err(error) => {
                 tracing::warn!(%error, "a batch of queued sends became indeterminate");
+                let detail = format!("DELIVERY INDETERMINATE: {error}");
+                let post = batch_status(&records, "delivery-failed", &detail);
                 for mut record in records {
                     transition(
                         &self.store,
@@ -713,22 +788,32 @@ impl OfflineService {
                         now_ms,
                     )
                     .await?;
-                    self.post_target_status(
-                        &record,
-                        target_channel.clone(),
-                        "delivery-failed",
-                        &format!("DELIVERY INDETERMINATE: {error}"),
-                        now_ms,
-                    )
-                    .await?;
                     outcomes.push((
                         record.command.id,
                         Err(ServiceError::AdmissionFailed(WorkflowState::Indeterminate)),
                     ));
                 }
+                self.post_status(post, target_channel, now_ms).await?;
                 return Ok(outcomes);
             }
         };
+        let unconfirmed = receipt.status == AdmissionStatus::Indeterminate
+            && receipt.prompt_written == Some(true);
+        let detail = receipt
+            .detail
+            .clone()
+            .unwrap_or_else(|| "no admission detail was provided".into());
+        let post = match receipt.status {
+            // Still queued, so there is nothing to say yet.
+            AdmissionStatus::Busy => None,
+            AdmissionStatus::Accepted => Some(("submitted", ACCEPTED_DETAIL.to_owned())),
+            _ if unconfirmed => Some(("submitted", UNCONFIRMED_DETAIL.to_owned())),
+            status => Some((
+                "delivery-failed",
+                format!("DELIVERY FAILED: {status:?}: {detail}"),
+            )),
+        }
+        .map(|(purpose, detail)| batch_status(&records, purpose, &detail));
         for mut record in records {
             let id = record.command.id;
             let own = crate::domain::AdmissionReceipt {
@@ -737,9 +822,7 @@ impl OfflineService {
             };
             // Written but not seen taken: it waits for the agent's record of
             // the combined prompt, by the batch's request or its hash.
-            if receipt.status == AdmissionStatus::Indeterminate
-                && receipt.prompt_written == Some(true)
-            {
+            if unconfirmed {
                 record.workflow.record_target_receipt(&own, &target)?;
                 record.proof = Some(DeliveryProof {
                     agent_id: target.agent_id.clone(),
@@ -755,11 +838,8 @@ impl OfflineService {
                 record.workflow.submitted_target = Some(target.clone());
                 transition(&self.store, &mut record, WorkflowState::Submitted, now_ms).await?;
                 let ack = ServiceAck::submitted(&record.command);
-                outcomes.push((
-                    id,
-                    self.complete_submission(record, target_channel.clone(), ack, now_ms)
-                        .await,
-                ));
+                self.open_owed_reply(&record, now_ms).await?;
+                outcomes.push((id, self.settle_submission(record, ack, now_ms).await));
                 continue;
             }
             let expected = record.workflow.state;
@@ -770,31 +850,23 @@ impl OfflineService {
                 WorkflowState::AwaitingTargetIdle => Ok(ServiceAck::queued(&record.command)),
                 WorkflowState::Submitted => {
                     let ack = ServiceAck::submitted(&record.command);
-                    self.complete_submission(record, target_channel.clone(), ack, now_ms)
-                        .await
+                    self.open_owed_reply(&record, now_ms).await?;
+                    self.settle_submission(record, ack, now_ms).await
                 }
                 WorkflowState::Indeterminate | WorkflowState::Failed => {
-                    let detail = receipt
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| "no admission detail was provided".into());
-                    self.post_target_status(
-                        &record,
-                        target_channel.clone(),
-                        "delivery-failed",
-                        &format!("DELIVERY FAILED: {:?}: {detail}", receipt.status),
-                        now_ms,
-                    )
-                    .await?;
                     Err(ServiceError::AdmissionRejected {
                         state,
                         status: receipt.status,
-                        detail,
+                        detail: detail.clone(),
                     })
                 }
                 state => Err(ServiceError::AdmissionFailed(state)),
             };
             outcomes.push((id, outcome));
+        }
+        // Posted once every record is saved, so a slow channel holds up none.
+        if let Some(post) = post {
+            self.post_status(post, target_channel, now_ms).await?;
         }
         Ok(outcomes)
     }
@@ -1012,11 +1084,45 @@ impl OfflineService {
 
     async fn complete_submission(
         &self,
-        mut record: StoredWorkflow,
+        record: StoredWorkflow,
         target_channel: (ChannelKind, String),
         ack: ServiceAck,
         now_ms: i64,
     ) -> Result<ServiceAck, ServiceError> {
+        let (purpose, detail) = if ack.delivery_state == "steered" {
+            (
+                "steered",
+                if ack.steering_acknowledged == Some(true) {
+                    "active-turn steering submitted and observer acknowledged"
+                } else {
+                    "active-turn steering submitted without acknowledgement; waiting for the agent to record it"
+                },
+            )
+        } else if record.proof.is_some() {
+            ("submitted", UNCONFIRMED_DETAIL)
+        } else {
+            ("submitted", ACCEPTED_DETAIL)
+        };
+        // A send that went straight in is confirmed only seconds after its
+        // [pending] line, so its [submitted] line would add nothing; one that
+        // waited in the queue, was steered or is unconfirmed is still told.
+        let announced =
+            purpose != "submitted" || record.proof.is_some() || record.response.is_some();
+        // Opened first, so an answer that comes during the post below counts.
+        self.open_owed_reply(&record, now_ms).await?;
+        if announced {
+            self.post_target_status(&record, target_channel, purpose, detail, now_ms)
+                .await?;
+        }
+        self.settle_submission(record, ack, now_ms).await
+    }
+
+    /// Opens the reply debt of a delivered send that asks for a reply.
+    async fn open_owed_reply(
+        &self,
+        record: &StoredWorkflow,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
         if record.command.reply
             && let Some(target) = record.workflow.submitted_target.as_ref()
         {
@@ -1037,33 +1143,16 @@ impl OfflineService {
                 })
                 .await?;
         }
-        let (purpose, detail) = if ack.delivery_state == "steered" {
-            (
-                "steered",
-                if ack.steering_acknowledged == Some(true) {
-                    "active-turn steering submitted and observer acknowledged"
-                } else {
-                    "active-turn steering submitted without acknowledgement; waiting for the agent to record it"
-                },
-            )
-        } else {
-            (
-                "submitted",
-                if record.proof.is_some() {
-                    "prompt written but not confirmed; waiting for the agent to record it"
-                } else {
-                    "prompt accepted by Wakterm"
-                },
-            )
-        };
-        // A send that went straight in is confirmed only seconds after its
-        // [pending] line, so its [submitted] line would add nothing; one that
-        // waited in the queue, was steered or is unconfirmed is still told.
-        let was_queued = record.response.is_some();
-        if purpose != "submitted" || record.proof.is_some() || was_queued {
-            self.post_target_status(&record, target_channel, purpose, detail, now_ms)
-                .await?;
-        }
+        Ok(())
+    }
+
+    /// Records a delivered send's outcome.
+    async fn settle_submission(
+        &self,
+        mut record: StoredWorkflow,
+        ack: ServiceAck,
+        now_ms: i64,
+    ) -> Result<ServiceAck, ServiceError> {
         record.response = Some(serde_json::to_value(&ack)?);
         if record.proof.is_some() {
             // Settled by settle_steered_sends once the target records it.
@@ -1148,21 +1237,40 @@ impl OfflineService {
         detail: &str,
         now_ms: i64,
     ) -> Result<(), ServiceError> {
-        let item = OutboxItem {
+        let post = StatusPost {
+            workflow_id: record.command.id,
             id: EffectId::named(record.command.id, &format!("target-{purpose}")),
-            route_id: Some(record.workflow.target_route_id),
+            route_id: record.workflow.target_route_id,
             sender_harness: Some(record.workflow.observed_source.harness.clone()),
             source_agent: record
                 .workflow
                 .submitted_target
                 .clone()
                 .or_else(|| Some(record.workflow.observed_target.clone())),
-            kind,
-            destination,
             body: format!(
                 "{}\n{detail}",
                 request_status_header(purpose, &record.command)
             ),
+        };
+        self.post_status(post, (kind, destination), now_ms).await
+    }
+
+    /// Posts about a delivery. A channel that refuses the post does not undo
+    /// the delivery.
+    async fn post_status(
+        &self,
+        post: StatusPost,
+        (kind, destination): (ChannelKind, String),
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        let item = OutboxItem {
+            id: post.id,
+            route_id: Some(post.route_id),
+            sender_harness: post.sender_harness,
+            source_agent: post.source_agent,
+            kind,
+            destination,
+            body: post.body,
             attachments: Vec::new(),
             actions: Vec::new(),
             state: OutboxState::Pending,
@@ -1175,13 +1283,12 @@ impl OfflineService {
             turn_end: None,
         };
         match self
-            .deliver_channel_effect(record.command.id, item, now_ms, None, true)
+            .deliver_channel_effect(post.workflow_id, item, now_ms, None, true)
             .await
         {
-            Ok(_) | Err(ServiceError::Adapter(_)) => {}
-            Err(error) => return Err(error),
+            Ok(_) | Err(ServiceError::Adapter(_)) => Ok(()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     pub async fn accept_terminal(
@@ -1497,4 +1604,60 @@ fn callback_envelope_from_value(workflow: &StoredWorkflow, returned: &ReturnDeli
         returned.result["status"].as_str().unwrap_or("unknown"),
         returned.result["message"].as_str().unwrap_or_default()
     )
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn send(index: usize, harness: &str, reply: bool) -> StoredWorkflow {
+        let id = format!("{index:08x}-0000-4000-8000-000000000000");
+        let route = "00000000-0000-4000-8000-000000000001";
+        let agent = |harness: &str| json!({"agent_id": "a", "incarnation_id": "i", "harness": harness, "pane_id": null});
+        serde_json::from_value(json!({
+            "command": {
+                "id": id, "source": "agent-job", "target": "loop",
+                "message": format!("Job {index} succeeded.\nLast output: {index} rows"),
+                "return_final": false, "steer": false, "reply": reply, "timeout_ms": 0,
+            },
+            "workflow": {
+                "id": id, "semantic_hash": "h", "source_route_id": route,
+                "target_route_id": route, "target_effect_id": id,
+                "observed_source": agent(harness), "observed_target": agent("claude"),
+                "submitted_target": null, "target_admission_receipt": null,
+                "state": "awaiting_target_idle",
+            },
+            "response": null, "created_at_ms": 0, "updated_at_ms": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_big_batch_shortens_all_but_the_newest_notices() {
+        let small = (0..FULL_NOTICES)
+            .map(|index| send(index, "external", false))
+            .collect::<Vec<_>>();
+        let prompt = batch_prompt(&small, "claude");
+        assert!(prompt.starts_with("10 messages arrived while you were busy, oldest first:"));
+        assert!(prompt.contains("Last output: 0 rows"));
+
+        // An agent's message and one that asks for a reply came first, then
+        // two notices more than are carried whole.
+        let mut records = vec![send(100, "claude", false), send(101, "external", true)];
+        records.extend((0..FULL_NOTICES + 2).map(|index| send(index, "external", false)));
+        let prompt = batch_prompt(&records, "claude");
+        assert!(prompt.starts_with("14 messages arrived while you were busy.\n\nThe 2 oldest"));
+        for whole in [100, 101, 2, 11] {
+            assert!(
+                prompt.contains(&format!("Last output: {whole} rows")),
+                "{whole}"
+            );
+        }
+        for short in [0, 1] {
+            assert!(prompt.contains(&format!(
+                ", 0000000{short}, agent-job: Job {short} succeeded.\n"
+            )));
+            assert!(!prompt.contains(&format!("Last output: {short} rows")));
+        }
+    }
 }

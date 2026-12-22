@@ -740,6 +740,24 @@ impl StoreHandle {
             .await
     }
 
+    /// The sends whose request ID starts with a prefix, at most two, so a
+    /// caller can tell an ambiguous prefix.
+    pub async fn workflows_by_prefix(&self, prefix: String) -> StoreResult<Vec<StoredWorkflow>> {
+        self.run(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT record_json FROM workflows
+                 WHERE request_id >= ?1 AND request_id < ?1 || 'g' LIMIT 2",
+            )?;
+            let rows = statement
+                .query_map(params![prefix], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.iter()
+                .map(|json| serde_json::from_str(json).map_err(Into::into))
+                .collect()
+        })
+        .await
+    }
+
     pub async fn save_workflow(
         &self,
         record: StoredWorkflow,
