@@ -179,7 +179,10 @@ fi
     assert_eq!(receipt.request_id, request_id);
     assert_eq!(receipt.prompt_written, Some(true));
 
-    let steering = cli.steer(&resolved, "steer this turn").await.unwrap();
+    let steering = cli
+        .steer(&resolved, "steer this turn", false)
+        .await
+        .unwrap();
     assert!(steering.acknowledged());
 
     let approval = cli
@@ -198,6 +201,41 @@ fi
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].terminal_event_sequence, 41);
     assert_eq!(events[0].final_message.as_deref(), Some("done"));
+}
+
+#[tokio::test]
+async fn an_urgent_steer_is_read_at_once_where_wakterm_supports_it() {
+    for (capability, now, passed) in [
+        (r#","agent_send_now.v1""#, true, true),
+        (r#","agent_send_now.v1""#, false, false),
+        ("", true, false),
+    ] {
+        let (_directory, binary) = fake_cli(
+            &r#"
+operation="$*"
+if [[ "$operation" == *"agent capabilities"* ]]; then
+  printf '%s\n' '{"schema":"wakterm.agent-api.v1","api_major":1,"capabilities":["catalog.v1","prompt_admission.v1","return_request_terminal_stream.v1"EXTRA]}'
+elif [[ "$operation" == *"agent send agent-zola"* ]]; then
+  cat >/dev/null
+  send_now=null
+  if [[ "$operation" == *"--now"* ]]; then send_now='{"pressed":true,"detail":null}'; fi
+  printf '{"agent_id":"agent-zola","agent_name":"zola","pane_id":9,"transport":"ObservedPty","submitted":true,"acknowledgement":{"kind":"observer","acknowledged":true,"latency_ms":1,"session_path":null,"detail":null},"send_now":%s}\n' "$send_now"
+else
+  exit 92
+fi
+"#
+            .replace("EXTRA", capability),
+        );
+        let socket = tempdir().unwrap().path().join("mux.sock");
+        let cli = WaktermCli::new(&binary, &socket, Duration::from_secs(2));
+        let receipt = cli.steer(&binding(), "under attack", now).await.unwrap();
+        assert!(receipt.acknowledged());
+        assert_eq!(
+            receipt.send_now.is_some_and(|sent| sent.pressed),
+            passed,
+            "{capability:?} {now}"
+        );
+    }
 }
 
 #[tokio::test]
