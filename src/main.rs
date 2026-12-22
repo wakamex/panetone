@@ -158,21 +158,9 @@ struct SendArgs {
     #[arg(
         long,
         value_enum,
-        conflicts_with_all = ["queue", "urgent"],
-        help = "When a busy target reads the message: steer, after its current step; idle, once its turn ends; now, at once, by stopping its running turn and the command it runs. An idle target starts a turn with it in every mode (default: steer for an agent, idle for --as)"
+        help = "When a busy target reads the message: steer, after its current step; idle, once its turn ends; now, at once, by stopping its running turn and the command it runs. An idle target starts a turn with it in every mode (default: steer)"
     )]
     mode: Option<ModeArg>,
-    #[arg(
-        long,
-        help = "Wait for a busy target to become idle instead of delivering into its active turn"
-    )]
-    queue: bool,
-    #[arg(
-        long,
-        conflicts_with = "queue",
-        help = "Deliver into a busy target's active turn at once although the sender is outside Wakterm (--as), whose messages otherwise wait for the turn to end; an agent's messages already do this"
-    )]
-    urgent: bool,
     #[command(flatten)]
     control: ControlSocketArgs,
     message: String,
@@ -1199,8 +1187,6 @@ async fn run_send(args: SendArgs) -> Result<()> {
             return_final: false,
             reply: args.reply,
             mode: args.mode.map(SendMode::from),
-            queue: args.queue,
-            urgent: args.urgent,
             timeout_ms: 0,
         };
         let socket = &socket;

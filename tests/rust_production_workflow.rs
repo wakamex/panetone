@@ -544,7 +544,8 @@ async fn a_route_with_several_agents_is_addressed_by_agent_name() {
                 daemon.socket.to_str().unwrap(),
                 "--to",
                 target,
-                "--queue",
+                "--mode",
+                "idle",
                 "hello",
             ])
             .env("WAKTERM_BIN", &wakterm)
@@ -937,7 +938,7 @@ async fn cli_steer_queues_when_the_target_cannot_take_input() {
 }
 
 #[tokio::test]
-async fn an_urgent_external_send_enters_the_active_turn() {
+async fn an_external_send_enters_the_active_turn_unless_it_asks_for_idle() {
     let directory = tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let database = directory.path().join("state.sqlite3");
@@ -966,11 +967,9 @@ async fn an_urgent_external_send_enters_the_active_turn() {
     let steered =
         |text: &str| fs::read_to_string(&steered_prompt).is_ok_and(|prompt| prompt.contains(text));
 
-    assert_eq!(send(&[], "fuel is low"), "queued");
-    assert!(!steered_prompt.exists());
     assert_eq!(send(&["--mode", "idle"], "job is done"), "queued");
     assert!(!steered_prompt.exists());
-    assert_eq!(send(&["--urgent"], "injured"), "submitted");
+    assert_eq!(send(&[], "injured"), "submitted");
     assert!(steered("injured"));
     assert_eq!(send(&["--mode", "steer"], "under attack"), "submitted");
     assert!(steered("under attack") && steered("From: ghost-alarm (external)"));
@@ -979,7 +978,7 @@ async fn an_urgent_external_send_enters_the_active_turn() {
     // enters the turn soon after, ahead of the notice.
     let blocked = directory.path().join("blocked");
     fs::write(&blocked, b"").unwrap();
-    assert_eq!(send(&["--urgent"], "ship lost"), "queued");
+    assert_eq!(send(&["--mode", "now"], "ship lost"), "queued");
     fs::remove_file(&blocked).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !steered("ship lost") {

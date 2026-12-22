@@ -233,7 +233,7 @@ A successful acknowledgement is:
 }
 ```
 
-`mode` says when a busy target reads the message; an idle one starts a turn with it in every mode. `steer` has the running turn read it after its current step, `idle` waits for the turn to end, and `now` stops the running turn, and the command it runs, so the message is read at once. Without `mode`, an agent's message steers and an external `sender`'s waits for idle. `queue: true` (`--queue`) is the older name of `idle`, and `urgent: true` (`--urgent`) of `steer` for an external sender; `mode` overrides both, and they will be removed.
+`mode` says when a busy target reads the message; an idle one starts a turn with it in every mode. `steer` has the running turn read it after its current step, `idle` waits for the turn to end, and `now` stops the running turn, and the command it runs, so the message is read at once. Without `mode`, every message steers.
 
 A message the target took returns `delivery_state: "submitted"` and `submitted: true`, whether it started a turn or joined one, with a `delivery_detail` when it stopped a running turn. A `now` message, and an external sender's `steer` message, does not wait for its posts in the target's channel, so a stalled channel does not hold it up.
 
@@ -245,7 +245,7 @@ A waiting message returns a successful durable registration with `delivery_state
 
 A dialog, question, startup prompt or draft in the target's input box blocks a message in any mode. Nothing is written, and the message waits in the busy queue with `delivery_state: "queued"`, as does a `steer` or `now` message to a harness that cannot do that during a turn, which is offered as `idle` instead. A `steer` or `now` message is tried again every 5 seconds or so, on its own and ahead of messages waiting for the turn to end, and is delivered once the target can take it. A channel message to such a target stays pending and is retried the same way. If a queued message later fails or becomes indeterminate, Panetone posts the outcome in the target's channel and also sends the sending agent a one-way message from the target's route, `[Panetone] Your queued message REQUEST_ID to TARGET ("SUMMARY") was not delivered: REASON` or `may not have been delivered`, since its acknowledgement said only that the message was queued. A sender outside Wakterm, or one no longer running, is not told.
 
-Requests that carry the retired `steer` field are accepted and the field is ignored.
+The retired `steer`, `queue` and `urgent` fields are ignored.
 
 If Wakterm may have accepted a prompt but Panetone did not receive or persist a
 definitive receipt, the workflow becomes indeterminate and is never retried

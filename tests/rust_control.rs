@@ -18,7 +18,7 @@ use uuid::Uuid;
 struct Echo;
 
 #[tokio::test]
-async fn send_help_explains_queue_and_reply_modes() {
+async fn send_help_explains_delivery_and_reply_modes() {
     let output = Command::new(env!("CARGO_BIN_EXE_panetone"))
         .args(["send", "--help"])
         .output()
@@ -29,8 +29,11 @@ async fn send_help_explains_queue_and_reply_modes() {
     assert!(stdout.contains("--reply"));
     assert!(stdout.contains("[alias: --return-final]"));
     assert!(stdout.contains("tags a message [panetone:reply]"));
-    assert!(stdout.contains("Wait for a busy target to become idle"));
-    assert!(!stdout.contains("--steer"));
+    assert!(stdout.contains("When a busy target reads the message"));
+    assert!(stdout.contains("[possible values: steer, idle, now]"));
+    for retired in ["--steer", "--queue", "--urgent"] {
+        assert!(!stdout.contains(retired));
+    }
 }
 
 impl ControlHandler for Echo {

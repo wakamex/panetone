@@ -14,7 +14,7 @@ Steering delivers at once but gives the message no turn of its own, so the turn'
 
 Messages are delivered when they are sent. Local control `send` and authorized Telegram and Signal input ask Wakterm to `steer`: an idle agent accepts the message as a new prompt, and a busy one reads it in its running turn. Wakterm takes the mode, `steer`, `idle` or `now`, in one idempotent call and refuses before writing when it cannot do what the mode says.
 
-A sender that wants its message to start a turn after the current work asks for `idle`, which waits durably for the target to become idle. One whose message cannot wait for the current step asks for `now`, which stops the running turn. A message from a sender outside Wakterm waits for idle unless it gives a mode.
+A sender that wants its message to start a turn after the current work asks for `idle`, which waits durably for the target to become idle. One whose message cannot wait for the current step asks for `now`, which stops the running turn. The default is `steer` for every sender, so a script that sends routine notices asks for `idle`.
 
 A request that wants a reply is delivered the same way, idle or busy; the target answers with a tagged message, as [ADR 0006](0006-tagged-replies.md) describes.
 
