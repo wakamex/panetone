@@ -24,6 +24,7 @@ use crate::domain::{
 };
 use crate::wakterm::{AgentCatalog, ApprovalRequest, EventRecord};
 
+mod indexes;
 mod replies;
 mod rooms;
 
@@ -1141,13 +1142,7 @@ impl StoreHandle {
     /// buttons.
     pub async fn approval_posts_with_buttons(&self, since_ms: i64) -> StoreResult<Vec<OutboxItem>> {
         self.run(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT record_json FROM outbox
-                 WHERE channel = 'telegram' AND state = 'delivered' AND created_at_ms >= ?1
-                   AND EXISTS (
-                       SELECT 1 FROM json_each(record_json, '$.actions')
-                       WHERE json_extract(value, '$.id') LIKE 'wakap:%')",
-            )?;
+            let mut statement = connection.prepare(indexes::APPROVAL_POSTS)?;
             let rows = statement.query_map(params![since_ms], |row| row.get::<_, String>(0))?;
             rows.map(|json| Ok(serde_json::from_str::<OutboxItem>(&json?)?))
                 .collect()
@@ -1160,16 +1155,9 @@ impl StoreHandle {
     pub async fn form_post(&self, request_id: String) -> StoreResult<Option<OutboxItem>> {
         self.run(move |connection| {
             connection
-                .query_row(
-                    "SELECT record_json FROM outbox
-                     WHERE channel = 'telegram' AND state = 'delivered'
-                       AND EXISTS (
-                           SELECT 1 FROM json_each(record_json, '$.actions')
-                           WHERE json_extract(value, '$.id') LIKE 'wakf:' || ?1 || ':%')
-                     ORDER BY rowid DESC LIMIT 1",
-                    params![request_id],
-                    |row| row.get::<_, String>(0),
-                )
+                .query_row(indexes::FORM_POST, params![request_id], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()?
                 .map(|json| Ok(serde_json::from_str::<OutboxItem>(&json)?))
                 .transpose()
@@ -1378,6 +1366,7 @@ fn open_database(path: &Path) -> StoreResult<Connection> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     migrate_schema(&mut connection)?;
+    connection.execute_batch(indexes::INDEXES)?;
     Ok(connection)
 }
 
@@ -1814,16 +1803,9 @@ fn output_disposition(
 
 fn get_approval(connection: &Connection, request_id: &str) -> StoreResult<Option<StoredApproval>> {
     let row = connection
-        .query_row(
-            "SELECT route_id, record_json
-             FROM agent_events
-             WHERE json_extract(record_json, '$.approval.request_id') = ?1
-               AND route_id IS NOT NULL
-             ORDER BY sequence DESC
-             LIMIT 1",
-            params![request_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
+        .query_row(indexes::APPROVAL, params![request_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .optional()?;
     row.map(|(route_id, record_json)| {
         let event: EventRecord = serde_json::from_str(&record_json)?;
@@ -3065,14 +3047,7 @@ fn turn_origin(
     }
     let origin = connection
         .query_row(
-            "SELECT channel, json_extract(record_json, '$.destination') FROM inbox
-             WHERE json_extract(record_json, '$.proof.agent_id') = ?1
-               AND (json_extract(record_json, '$.proof.request_id') = ?3
-                    OR ?2 IN (
-                        json_extract(record_json, '$.proof.input_sha256'),
-                        json_extract(record_json, '$.proof.tab_expanded_sha256')
-                    ))
-             ORDER BY created_at_ms DESC LIMIT 1",
+            indexes::TURN_ORIGIN,
             params![event.agent_id, input.input_sha256, input.request_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -3406,26 +3381,7 @@ fn pending_returns(connection: &Connection) -> StoreResult<Vec<ReturnDelivery>> 
 
 fn has_unresolved_terminal(connection: &Connection) -> StoreResult<bool> {
     connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM workflows AS workflow
-                 WHERE json_extract(workflow.record_json, '$.command.return_final') = 1
-                   -- A steered request is answered by message, not by a terminal.
-                   AND COALESCE(
-                       json_extract(workflow.record_json, '$.response.delivery_state'), ''
-                   ) != 'steered'
-                   AND json_type(
-                       workflow.record_json,
-                       '$.workflow.submitted_target'
-                   ) = 'object'
-                   AND NOT EXISTS(
-                       SELECT 1 FROM return_deliveries AS returned
-                       WHERE returned.request_id = workflow.request_id
-                   )
-             )",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(indexes::UNRESOLVED_TERMINAL, [], |row| row.get(0))
         .map_err(StoreError::from)
 }
 
@@ -3566,10 +3522,7 @@ fn find_delivered_outbox(
 ) -> StoreResult<Option<OutboxItem>> {
     let json = connection
         .query_row(
-            "SELECT record_json FROM outbox
-             WHERE channel = ?1 AND destination = ?2 AND state = 'delivered'
-               AND json_extract(record_json, '$.external_receipt') = ?3
-             ORDER BY updated_at_ms DESC LIMIT 1",
+            indexes::DELIVERED_OUTBOX,
             params![channel_name(channel), destination, external_receipt],
             |row| row.get::<_, String>(0),
         )
@@ -3628,12 +3581,7 @@ fn is_latest_turn(connection: &Connection, event: &EventRecord) -> StoreResult<b
 fn input_recorded(connection: &Connection, proof: &DeliveryProof) -> StoreResult<bool> {
     Ok(connection
         .query_row(
-            "SELECT 1 FROM agent_events
-             WHERE agent_id = ?1 AND sequence > ?2
-               AND kind IN ('input_accepted', 'turn_started')
-               AND (json_extract(record_json, '$.request_id') = ?5
-                    OR json_extract(record_json, '$.input_sha256') IN (?3, ?4))
-             LIMIT 1",
+            indexes::INPUT_RECORDED,
             params![
                 proof.agent_id,
                 proof.after_sequence,
