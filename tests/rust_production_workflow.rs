@@ -923,7 +923,6 @@ async fn cli_steer_queues_when_the_target_cannot_take_input() {
             "source",
             "--to",
             "target",
-            "--steer",
             "correct the active turn",
         ],
     );

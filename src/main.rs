@@ -165,9 +165,6 @@ struct SendArgs {
         help = "Deliver into a busy target's active turn at once although the sender is outside Wakterm (--as), whose messages otherwise wait for the turn to end; an agent's messages already do this"
     )]
     urgent: bool,
-    /// Accepted for older callers; delivering into an active turn is the default.
-    #[arg(long, hide = true, conflicts_with = "queue")]
-    steer: bool,
     #[command(flatten)]
     control: ControlSocketArgs,
     message: String,
