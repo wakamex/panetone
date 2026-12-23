@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use panetone::channels::{InboundMessage, SignalSubscriber, TelegramPoller};
+use panetone::channels::{InboundBatch, InboundMessage, SignalSubscriber, TelegramPoller};
 use panetone::service::SignalReceiver;
 
 const DEFAULT_SIGNAL: SignalReceiver<'static> = SignalReceiver {
@@ -1351,4 +1351,99 @@ async fn a_telegram_group_of_a_route_takes_members_only_when_the_route_lets_them
             ("chat:-2002".to_string(), "owner here".to_string()),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_attachment_without_a_caption_keeps_a_line_of_its_own() {
+    const ONE: &str = "[attached image/png: /a/one.png]";
+    const TWO: &str = "[attached image/png: /a/one.png]\n[attached image/jpeg: /a/two.jpg]";
+    const VOICE: &str = "[attached audio/ogg: /a/voice.ogg]";
+    const CAPTIONED: &str = "look\n[attached image/png: /a/one.png]";
+    let directory = tempdir().unwrap();
+    let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();
+    for (title, allow_members, chat_id) in [("group", true, -2001), ("own", false, -2002)] {
+        let route = Route {
+            id: RouteId::new(Uuid::new_v4()),
+            title: title.into(),
+            channels: vec![
+                ChannelBinding::Signal {
+                    group_id: title.into(),
+                    allow_members,
+                    account: Some(format!("account-{title}")),
+                    direct: true,
+                },
+                ChannelBinding::TelegramGroup {
+                    chat_id,
+                    allow_members,
+                },
+            ],
+            agent: None,
+        };
+        store.save_route(route, 1).await.unwrap();
+    }
+    let ingestor = InboundIngestor::new(store.clone());
+    let message = |channel, id: usize, destination: &str, body: &str| InboundMessage {
+        channel,
+        external_id: format!("owner:{id}"),
+        destination: destination.into(),
+        sender_id: Some("owner".into()),
+        sender: Some("Han Du".into()),
+        reply_to_external_id: None,
+        body: body.into(),
+        quoted: None,
+    };
+    let mut expected = Vec::new();
+    for (id, account, destination, body, opening) in [
+        (1, "account-group", "group", ONE, "Han says:\n"),
+        (2, "account-group", "group", TWO, "Han says:\n"),
+        (3, "account-group", "group", VOICE, "Han says:\n"),
+        (4, "account-group", "group", CAPTIONED, "Han says: "),
+        (
+            5,
+            "account-group",
+            "direct:owner",
+            ONE,
+            "[direct message] Han says:\n",
+        ),
+        (6, "account-own", "direct:owner", ONE, "[direct message]\n"),
+    ] {
+        let receiver = SignalReceiver {
+            account,
+            default: false,
+        };
+        let message = message(ChannelKind::Signal, id, destination, body);
+        assert!(
+            ingestor
+                .persist_signal(message, "owner", receiver, id as i64)
+                .await
+                .unwrap()
+        );
+        expected.push(format!("{opening}{body}"));
+    }
+    let batch = InboundBatch {
+        messages: vec![
+            message(ChannelKind::Telegram, 7, "chat:-2001", ONE),
+            message(ChannelKind::Telegram, 8, "chat:-2001", TWO),
+        ],
+        approvals: Vec::new(),
+        form_taps: Vec::new(),
+        unknown_taps: Vec::new(),
+        next_offset: 9,
+    };
+    ingestor
+        .persist_telegram_batch("telegram_offset", batch, "owner", 7)
+        .await
+        .unwrap();
+    expected.extend([ONE, TWO].map(|body| format!("Han says:\n{body}")));
+
+    let bodies = store
+        .pending_inbox()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.body)
+        .collect::<Vec<_>>();
+    assert_eq!(bodies, expected);
+    assert!(panetone::transcribe::has_audio(&bodies[2]));
+    store.shutdown().await.unwrap();
 }

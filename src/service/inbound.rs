@@ -4,7 +4,9 @@ use thiserror::Error;
 
 use crate::archive::{ArchiveEntry, ChatArchives, split_attachments};
 use crate::channels::{ChannelDeliveryError, InboundBatch, InboundMessage, SignalSubscriber};
-use crate::domain::{ChannelBinding, SIGNAL_DIRECT_PREFIX, strip_invisible, telegram_chat_id};
+use crate::domain::{
+    ChannelBinding, SIGNAL_DIRECT_PREFIX, strip_invisible, telegram_chat_id, with_opening,
+};
 use crate::store::{InboxItem, StoreError, StoreHandle};
 
 #[derive(Debug, Error)]
@@ -210,7 +212,7 @@ impl InboundIngestor {
             if *allow_members {
                 name_sender(&mut message);
             }
-            message.body = format!("[direct message] {}", message.body);
+            message.body = with_opening("[direct message]", &message.body);
             return self.persist(message, now_ms).await;
         }
         let title = route.title.clone();
@@ -271,7 +273,7 @@ fn name_sender(message: &mut InboundMessage) {
         .and_then(|name| name.split_whitespace().next())
         .filter(|name| !name.is_empty())
         .unwrap_or("Unknown");
-    message.body = format!("{sender} says: {}", message.body);
+    message.body = with_opening(&format!("{sender} says:"), &message.body);
 }
 
 /// The line that tells the agent which message an inbound message replies to,

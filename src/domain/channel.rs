@@ -553,6 +553,23 @@ fn split_text(kind: ChannelKind, text: &str) -> Vec<String> {
     chunks
 }
 
+/// Puts an opening such as `Han says:` before a message. A message that starts
+/// with an attachment gets the opening on a line above it, because readers of
+/// attachments recognize only a whole `[attached TYPE: PATH]` line.
+pub fn with_opening(opening: &str, body: &str) -> String {
+    let separator = if body.starts_with("[attached ") {
+        '\n'
+    } else {
+        ' '
+    };
+    format!("{opening}{separator}{body}")
+}
+
+/// The message without the opening `with_opening` put before it.
+pub fn without_opening<'a>(opening: &str, body: &'a str) -> Option<&'a str> {
+    body.strip_prefix(opening)?.strip_prefix([' ', '\n'])
+}
+
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -637,6 +654,21 @@ mod tests {
         // Text alone is not split at Telegram's sizes either.
         original.attachments.clear();
         assert_eq!(chunk_outbox(original.clone()), vec![original]);
+    }
+
+    #[test]
+    fn an_opening_comes_off_as_it_was_put_on() {
+        for (body, opened) in [
+            ("hello", "Han says: hello"),
+            (
+                "[attached image/png: /a/x.png]",
+                "Han says:\n[attached image/png: /a/x.png]",
+            ),
+        ] {
+            assert_eq!(with_opening("Han says:", body), opened);
+            assert_eq!(without_opening("Han says:", opened), Some(body));
+        }
+        assert_eq!(without_opening("Han says:", "hello"), None);
     }
 }
 

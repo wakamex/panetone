@@ -20,7 +20,7 @@ use crate::control::{
 use crate::domain::{
     AdmissionStatus, AgentBinding, ChannelBinding, ChannelKind, EffectId, OutboxAction, OutboxItem,
     OutboxState, Route, RouteId, SIGNAL_DIRECT_PREFIX, SendCommand, SendMode, WorkflowId,
-    WorkflowState, signal_group_account,
+    WorkflowState, signal_group_account, with_opening, without_opening,
 };
 use crate::store::{
     DeliveryProof, EventCursorGap, InboxItem, ROOM_MARKER, ROOM_NAMES_KEY, ReplyDebt, ReplyMessage,
@@ -1351,7 +1351,7 @@ impl ProductionService {
                     } else {
                         delivery.speaker.clone()
                     };
-                    format!("{speaker} says: {}", delivery.text)
+                    with_opening(&format!("{speaker} says:"), &delivery.text)
                 })
                 .collect::<Vec<_>>();
             text.push_str(&messages.join("\n\n"));
@@ -1897,9 +1897,7 @@ impl ProductionService {
                     .and_then(|name| name.split_whitespace().next())
                     .unwrap_or("Someone")
                     .to_owned();
-                let text = item
-                    .body
-                    .strip_prefix(&format!("{speaker} says: "))
+                let text = without_opening(&format!("{speaker} says:"), &item.body)
                     .unwrap_or(&item.body)
                     .to_owned();
                 self.post_to_room(
