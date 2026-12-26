@@ -27,6 +27,7 @@ time = { version = "0.3.45", features = ["parsing"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 regex = "1.13.1"
 rustyline = "18"
+imagesize = "0.15.0"
 
 [dev-dependencies]
 tempfile = "3"

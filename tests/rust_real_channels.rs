@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use base64::Engine;
 use panetone::channels::{ChannelDeliveryError, RealChannels, SignalClient, TelegramClient};
 use panetone::domain::{
     ChannelAttachment, ChannelKind, EffectId, OutboxAction, OutboxItem, OutboxState,
@@ -130,6 +131,15 @@ async fn raw_http_server_answering(
     (format!("http://{address}"), task)
 }
 
+/// The start of a PNG of this size, followed by `text`, in Base64.
+fn png(width: u32, height: u32, text: &str) -> String {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(text.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 fn item(kind: ChannelKind, destination: &str) -> OutboxItem {
     OutboxItem {
         id: EffectId::new(Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()),
@@ -225,9 +235,9 @@ async fn telegram_sends_an_image_attachment_as_multipart_photo() {
     message.attachments.push(ChannelAttachment {
         file_name: "scene.png".into(),
         media_type: "image/png".into(),
-        size: 9,
+        size: 33,
         sha256: "unused-by-adapter".into(),
-        data_base64: "cG5nIGJ5dGVz".into(),
+        data_base64: png(800, 600, "png bytes"),
     });
 
     let receipt = telegram.send(&message).await.unwrap();
@@ -238,7 +248,7 @@ async fn telegram_sends_an_image_attachment_as_multipart_photo() {
         "POST /botfake-token/sendPhoto HTTP/1.1"
     );
     assert!(request.headers.contains("multipart/form-data"));
-    let body = String::from_utf8(request.body).unwrap();
+    let body = String::from_utf8_lossy(&request.body);
     assert!(body.contains("name=\"photo\"; filename=\"scene.png\""));
     assert!(body.contains("Content-Type: image/png"));
     assert!(body.contains("png bytes"));
@@ -260,14 +270,14 @@ async fn telegram_sends_multiple_images_as_one_media_group() {
             media_type: "image/png".into(),
             size: 5,
             sha256: "unused".into(),
-            data_base64: "Zmlyc3Q=".into(),
+            data_base64: png(800, 600, "first"),
         },
         ChannelAttachment {
             file_name: "second.jpg".into(),
             media_type: "image/jpeg".into(),
             size: 6,
             sha256: "unused".into(),
-            data_base64: "c2Vjb25k".into(),
+            data_base64: png(800, 600, "second"),
         },
     ];
 
@@ -278,7 +288,7 @@ async fn telegram_sends_multiple_images_as_one_media_group() {
         request.request_line,
         "POST /botfake-token/sendMediaGroup HTTP/1.1"
     );
-    let body = String::from_utf8(request.body).unwrap();
+    let body = String::from_utf8_lossy(&request.body);
     assert!(body.contains("attach://attachment_0"));
     assert!(body.contains("attach://attachment_1"));
     assert!(body.contains("filename=\"first.png\""));
@@ -301,7 +311,7 @@ async fn telegram_sends_photos_and_other_files_of_one_post_as_two_groups() {
         media_type: media_type.into(),
         size: 5,
         sha256: "unused".into(),
-        data_base64: "Zmlyc3Q=".into(),
+        data_base64: png(800, 600, "first"),
     };
     message.attachments = vec![
         attachment("all-rows.png", "image/png"),
@@ -317,18 +327,56 @@ async fn telegram_sends_photos_and_other_files_of_one_post_as_two_groups() {
         requests[0].request_line,
         "POST /botfake-token/sendPhoto HTTP/1.1"
     );
-    let first = String::from_utf8(requests[0].body.clone()).unwrap();
+    let first = String::from_utf8_lossy(&requests[0].body);
     assert!(first.contains("filename=\"all-rows.png\"") && first.contains("all four characters"));
     assert_eq!(
         requests[1].request_line,
         "POST /botfake-token/sendMediaGroup HTTP/1.1"
     );
-    let second = String::from_utf8(requests[1].body.clone()).unwrap();
+    let second = String::from_utf8_lossy(&requests[1].body);
     assert!(
         second.contains("filename=\"tomato-thinking.gif\"")
             && second.contains("filename=\"girl-thinking.gif\"")
     );
     assert!(!second.contains("all four characters"));
+}
+
+#[tokio::test]
+async fn telegram_gets_an_image_it_refuses_as_a_photo_as_a_document() {
+    // Too many pixels in all, too narrow, and not readable as an image.
+    for data in [
+        png(1075, 16018, ""),
+        png(100, 2001, ""),
+        "cG5nIGJ5dGVz".into(),
+    ] {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":[{\"message_id\":409},{\"message_id\":410}]}";
+        let (base, request) = raw_http_server(response).await;
+        let telegram =
+            TelegramClient::new(&base, "fake-token", -1001, Duration::from_secs(2)).unwrap();
+        let mut message = item(ChannelKind::Telegram, "77");
+        message.body = "the review".into();
+        let attachment = |name: &str, media_type: &str, data: &str| ChannelAttachment {
+            file_name: name.into(),
+            media_type: media_type.into(),
+            size: 5,
+            sha256: "unused".into(),
+            data_base64: data.into(),
+        };
+        message.attachments = vec![
+            attachment("review.md", "text/markdown", "Zmlyc3Q="),
+            attachment("review.png", "image/png", &data),
+        ];
+        telegram.send(&message).await.unwrap();
+        let request = request.await.unwrap();
+        assert_eq!(
+            request.request_line,
+            "POST /botfake-token/sendMediaGroup HTTP/1.1"
+        );
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains("\"type\":\"document\"") && !body.contains("\"type\":\"photo\""));
+        assert!(body.contains("filename=\"review.md\"") && body.contains("the review"));
+        assert!(body.contains("filename=\"review.png\""));
+    }
 }
 
 #[tokio::test]

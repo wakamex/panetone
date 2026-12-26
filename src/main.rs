@@ -471,6 +471,11 @@ enum ProductionWorker {
 /// How long the daemon waits at startup for the Wakterm Agent API to answer.
 const WAKTERM_STARTUP_WAIT: Duration = Duration::from_secs(300);
 
+/// How long a Signal post without attachments may take. signal-cli usually
+/// answers within a second, but on a loaded machine it has taken over 10, and a
+/// post given up on may still appear and is then sent twice.
+const SIGNAL_SEND_DEADLINE: Duration = Duration::from_secs(30);
+
 async fn run_production_daemon(args: ProductionArgs) -> Result<()> {
     let deadline = Duration::from_secs(10);
     let wakterm = WaktermCli::new(&args.wakterm_bin, &args.wakterm_socket, deadline);
@@ -504,7 +509,7 @@ async fn run_production_daemon(args: ProductionArgs) -> Result<()> {
         "Wakterm production preflight succeeded"
     );
 
-    let (channels, telegram, signal) = production_channels(&args, deadline)?;
+    let (channels, telegram, signal) = production_channels(&args)?;
     let store = StoreHandle::open(&args.database).context("open production store")?;
     let event_cursor = if args.replay_offline_output {
         store
@@ -691,7 +696,7 @@ type ProductionChannels = (RealChannels, Option<TelegramRuntime>, Vec<SignalRunt
 /// leaving them possibly posted and inviting a duplicate on retry.
 const TELEGRAM_DEADLINE: Duration = Duration::from_secs(45);
 
-fn production_channels(args: &ProductionArgs, deadline: Duration) -> Result<ProductionChannels> {
+fn production_channels(args: &ProductionArgs) -> Result<ProductionChannels> {
     let mut channels = RealChannels::default();
     let tokens = [
         ("claude", args.telegram_claude_token.as_ref()),
@@ -739,7 +744,7 @@ fn production_channels(args: &ProductionArgs, deadline: Duration) -> Result<Prod
     ) {
         (None, None, None) => Vec::new(),
         (Some(socket), Some(account), Some(owner)) => {
-            channels.signal = Some(SignalClient::new(socket, account, deadline));
+            channels.signal = Some(SignalClient::new(socket, account, SIGNAL_SEND_DEADLINE));
             vec![(socket.clone(), account.clone(), owner.clone(), None)]
         }
         _ => bail!("Signal requires WAK_SIG_SOCKET, WAK_SIG_ACCOUNT, and WAK_SIG_OWNER together"),
@@ -763,7 +768,7 @@ fn production_channels(args: &ProductionArgs, deadline: Duration) -> Result<Prod
         }
         channels
             .signal_extra
-            .push(SignalClient::new(&socket, account, deadline));
+            .push(SignalClient::new(&socket, account, SIGNAL_SEND_DEADLINE));
         signal.push((socket, account.to_owned(), owner.clone(), data_directory));
     }
 
@@ -1789,14 +1794,14 @@ mod tests {
         let mut args = production_args();
         args.telegram_chat = Some(-1001);
         args.telegram_claude_token = Some("test-token".into());
-        let error = match production_channels(&args, Duration::from_secs(1)) {
+        let error = match production_channels(&args) {
             Ok(_) => panic!("Telegram unexpectedly started without an owner"),
             Err(error) => error,
         };
         assert!(error.to_string().contains("WAK_TG_OWNER"));
 
         args.telegram_owner = Some("42".into());
-        assert!(production_channels(&args, Duration::from_secs(1)).is_ok());
+        assert!(production_channels(&args).is_ok());
     }
 
     #[test]

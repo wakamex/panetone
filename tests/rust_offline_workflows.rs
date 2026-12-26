@@ -1093,6 +1093,119 @@ async fn current_live_profile_exposes_the_general_event_cursor_contract() {
 }
 
 #[tokio::test]
+async fn an_unconfirmed_send_is_not_given_up_while_the_targets_turn_runs() {
+    let directory = tempdir().unwrap();
+    let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();
+    store.initialize_event_cursor(100).await.unwrap();
+    let wakterm = FakeWakterm::new(contract());
+    wakterm.script_receipts([AdmissionStatus::Busy, AdmissionStatus::Busy]);
+    wakterm.leave_steering_unacknowledged();
+    let service = OfflineService::new(store.clone(), wakterm, RecordingChannels::default());
+    let (source, target) = routes();
+    store.save_route(target.clone(), 1).await.unwrap();
+    let agents = vec![panetone::store::RouteAgent {
+        route_id: target.id,
+        agent: target.agent.clone().unwrap(),
+    }];
+    let event = |sequence: u64, kind: &str, input: Option<&str>| {
+        serde_json::from_value::<panetone::wakterm::EventRecord>(serde_json::json!({
+            "sequence": sequence,
+            "event_id": format!("event-{sequence}"),
+            "kind": kind,
+            "agent_id": "agent-target",
+            "incarnation_id": "target-incarnation-1",
+            "turn_id": format!("turn-{sequence}"),
+            "input_sha256": input.map(panetone::store::DeliveryProof::input_sha256),
+        }))
+        .unwrap()
+    };
+    // A long turn is running when both messages are typed.
+    store
+        .ingest_agent_events(
+            100,
+            101,
+            vec![event(101, "turn_started", None)],
+            agents.clone(),
+            50,
+        )
+        .await
+        .unwrap();
+    let send = |value| {
+        let mut request = command(value, false);
+        request.mode = SendMode::Steer;
+        request.message = format!("status {value}");
+        request
+    };
+    let (late, lost) = (send(140), send(141));
+    for request in [&late, &lost] {
+        service
+            .submit(request.clone(), &source, &target, 100)
+            .await
+            .unwrap();
+    }
+    let state = async |id| {
+        let record = store.get_workflow(id).await.unwrap().unwrap();
+        record.workflow.state
+    };
+
+    // Far past the 10 minutes, the turn still runs, so nobody is told.
+    let ended = 45 * 60 * 1000;
+    assert_eq!(service.settle_unconfirmed_sends(ended).await.unwrap(), 0);
+    store
+        .ingest_agent_events(
+            101,
+            102,
+            vec![event(102, "turn_final", None)],
+            agents.clone(),
+            ended,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .settle_unconfirmed_sends(ended + 1_000)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // The agent records one message as the next turn starts.
+    let typed = service.wakterm().steering_calls()[0].prompt.clone();
+    store
+        .ingest_agent_events(
+            102,
+            103,
+            vec![event(103, "turn_started", Some(&typed))],
+            agents,
+            ended + 2_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .settle_unconfirmed_sends(ended + 3_000)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(state(late.id).await, WorkflowState::Completed);
+    assert_eq!(state(lost.id).await, WorkflowState::Submitted);
+
+    // The other's sender is told a minute after that turn ended, although
+    // another turn is running by then.
+    assert_eq!(
+        service
+            .settle_unconfirmed_sends(ended + 60_000)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(state(lost.id).await, WorkflowState::Indeterminate);
+    drop(service);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_unacknowledged_steer_waits_for_the_target_to_record_it() {
     let directory = tempdir().unwrap();
     let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();

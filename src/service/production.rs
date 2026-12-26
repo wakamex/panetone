@@ -819,7 +819,8 @@ impl ProductionService {
     }
 
     /// Settles unconfirmed sends, then lists the queued messages of each agent
-    /// that can take them now, leaving out agents being served already.
+    /// that can take them now, leaving out agents being served already and
+    /// agents a channel message is waiting for.
     async fn queued_for_idle(
         &self,
         serving: &BTreeSet<String>,
@@ -861,10 +862,17 @@ impl ProductionService {
                 None => waiting.push((route, binding, vec![workflow])),
             }
         }
+        // A person's message goes first: with a steady stream of agent mail,
+        // each batch would start a turn that keeps the person waiting again.
+        let owed = self
+            .store
+            .agents_owed_channel_input()
+            .await
+            .map_err(error_string)?;
         let now = now_ms();
         let mut idle = Vec::new();
         for (route, binding, mut queued) in waiting {
-            if serving.contains(&binding.agent_id) {
+            if serving.contains(&binding.agent_id) || owed.contains(&binding.agent_id) {
                 continue;
             }
             // Wakterm would only refuse an agent in the middle of a turn, so
@@ -2100,7 +2108,12 @@ impl ProductionService {
             {
                 item.state = "delivered".into();
                 route.map(|route| (route.id, item.channel))
-            } else if now_ms >= proof.deadline_ms {
+            } else if self
+                .store
+                .proof_overdue(&proof, now_ms)
+                .await
+                .map_err(error_string)?
+            {
                 if let Some(route) = route {
                     self.notify_unconfirmed(&item, route, &proof.detail).await?;
                 }
@@ -8277,7 +8290,51 @@ fi
             feed_directory: None,
         };
 
-        assert_eq!(service.busy_once().await.unwrap(), 2);
+        // While a person's message to an agent is still waiting, that agent's
+        // queued mail waits behind it; other agents are served.
+        let mut message = InboxItem {
+            id: EffectId::new(Uuid::from_u128(907)),
+            channel: ChannelKind::Telegram,
+            external_id: "update-907".into(),
+            destination: "12".into(),
+            sender_id: Some("42".into()),
+            sender: Some("Mihai".into()),
+            reply_to_external_id: None,
+            body: "add automatic toggling of guns".into(),
+            state: "pending".into(),
+            created_at_ms: 1,
+            receipt: None,
+            proof: Some(DeliveryProof {
+                agent_id: "agent-success".into(),
+                after_sequence: 10,
+                input_sha256: DeliveryProof::input_sha256("add automatic toggling of guns"),
+                tab_expanded_sha256: DeliveryProof::tab_expanded_sha256(
+                    "add automatic toggling of guns",
+                ),
+                deadline_ms: i64::MAX,
+                detail: "Panetone restarted while delivering it".into(),
+                request_id: None,
+            }),
+            transcribed: false,
+            admission_round: 0,
+        };
+        assert!(store.accept_inbox(message.clone()).await.unwrap());
+        assert_eq!(service.busy_once().await.unwrap(), 1);
+        for id in [submitted_id, later_id] {
+            assert_eq!(
+                store
+                    .get_workflow(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .workflow
+                    .state,
+                WorkflowState::AwaitingTargetIdle
+            );
+        }
+        message.state = "delivered".into();
+        store.save_inbox(message, "pending", None).await.unwrap();
+        assert_eq!(service.busy_once().await.unwrap(), 1);
         assert_eq!(
             store
                 .get_workflow(later_id)

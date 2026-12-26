@@ -717,11 +717,21 @@ async fn telegram_send_media_group(
     telegram_response(response, item.kind).await
 }
 
+/// Whether Telegram takes a file as a photo: an image whose width and height
+/// add up to at most 10,000 pixels, neither more than 20 times the other. It
+/// refuses the whole post over any other, so those go as documents.
 fn telegram_photo(attachment: &crate::domain::ChannelAttachment) -> bool {
     matches!(
         attachment.media_type.as_str(),
         "image/jpeg" | "image/png" | "image/webp"
-    )
+    ) && attachment
+        .bytes()
+        .ok()
+        .and_then(|bytes| imagesize::blob_size(&bytes).ok())
+        .is_some_and(|size| {
+            let (short, long) = (size.width.min(size.height), size.width.max(size.height));
+            short + long <= 10_000 && long <= 20 * short
+        })
 }
 
 async fn telegram_response(

@@ -16,8 +16,9 @@ use crate::store::{
 };
 
 /// How long a message steered into a busy target without acknowledgement
-/// waits for the target to record taking it. Wakterm submits a steer an agent
-/// left in its input box when the turn ends, following it for 10 minutes.
+/// waits for the target to record taking it, or longer while the turn it was
+/// sent into still runs. Wakterm submits a steer an agent left in its input box
+/// when the turn ends, following it for 10 minutes.
 const SEND_PROOF_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// How long a workflow waits for the outbox worker to finish sending a post
 /// it took first; longer than a Telegram send's own deadline.
@@ -1122,8 +1123,8 @@ impl OfflineService {
     }
 
     /// Settles sends that were written but not confirmed. One
-    /// completes once the target records taking the message; if the deadline
-    /// passes first, it becomes indeterminate and its sender is told the
+    /// completes once the target records taking the message; if the wait for
+    /// that ends first, it becomes indeterminate and its sender is told the
     /// message may not have arrived.
     pub async fn settle_unconfirmed_sends(&self, now_ms: i64) -> Result<usize, ServiceError> {
         let mut settled = 0;
@@ -1138,8 +1139,8 @@ impl OfflineService {
                 || self.store.request_answered(record.command.id).await?
             {
                 WorkflowState::Completed
-            } else if now_ms >= proof.deadline_ms {
-                self.notify_unconfirmed_send(&record, &proof).await;
+            } else if self.store.proof_overdue(&proof, now_ms).await? {
+                self.notify_unconfirmed_send(&record, &proof, now_ms).await;
                 WorkflowState::Indeterminate
             } else {
                 continue;
@@ -1150,7 +1151,12 @@ impl OfflineService {
         Ok(settled)
     }
 
-    async fn notify_unconfirmed_send(&self, record: &StoredWorkflow, proof: &DeliveryProof) {
+    async fn notify_unconfirmed_send(
+        &self,
+        record: &StoredWorkflow,
+        proof: &DeliveryProof,
+        now_ms: i64,
+    ) {
         let command = &record.command;
         let mut text = format!(
             "[Panetone unconfirmed send] Your message to {} (request {}, \"{}\") may not have arrived: {}, and in {} minutes Wakterm recorded no sign of it taking the message. Resend it with a new request ID if it still matters.",
@@ -1158,7 +1164,7 @@ impl OfflineService {
             command.id,
             request_summary(&command.message),
             proof.detail,
-            SEND_PROOF_WINDOW_MS / 60_000,
+            now_ms.saturating_sub(proof.deadline_ms - SEND_PROOF_WINDOW_MS) / 60_000,
         );
         if command.reply {
             text.push_str(&format!(

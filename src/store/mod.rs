@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 #[cfg(target_os = "linux")]
@@ -38,6 +39,9 @@ pub const SCHEMA_VERSION: i64 = 9;
 const COMMAND_CAPACITY: usize = 128;
 /// Output observed this long before it is ingested is not posted.
 const STALE_OUTPUT_MS: i64 = 15 * 60 * 1000;
+/// How long after a turn ends the agent's record of a message that waited for
+/// that end may take to arrive.
+const PROOF_AFTER_TURN_MS: i64 = 60_000;
 /// An agent replies with only this token to stay silent in a group chat.
 const NO_REPLY: &str = "<panetone:no-reply>";
 
@@ -909,6 +913,49 @@ impl StoreHandle {
         self.request(|reply| Command::InboxInState {
             state: "pending",
             reply,
+        })
+        .await
+    }
+
+    /// Agents with a channel message that was offered to them and not taken
+    /// yet, as when they are busy.
+    pub async fn agents_owed_channel_input(&self) -> StoreResult<BTreeSet<String>> {
+        self.run(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT DISTINCT json_extract(record_json, '$.proof.agent_id') FROM inbox
+                 WHERE state IN ('pending', 'admission_prepared')
+                   AND json_extract(record_json, '$.proof.agent_id') IS NOT NULL",
+            )?;
+            Ok(statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    /// Whether the time to wait for proof of a delivery is over. An agent can
+    /// record a message only when its running turn ends, so past the deadline
+    /// the wait lasts until that turn has ended and its record had time to
+    /// arrive.
+    pub async fn proof_overdue(&self, proof: &DeliveryProof, now_ms: i64) -> StoreResult<bool> {
+        if now_ms < proof.deadline_ms {
+            return Ok(false);
+        }
+        let (agent_id, after_sequence) = (proof.agent_id.clone(), proof.after_sequence);
+        self.run(move |connection| {
+            let ended_at = connection
+                .query_row(
+                    indexes::TURN_END_AFTER,
+                    params![agent_id, after_sequence],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            Ok(match ended_at {
+                Some(ended_at) => now_ms.saturating_sub(ended_at) >= PROOF_AFTER_TURN_MS,
+                None => !connection.query_row(indexes::IN_TURN, params![agent_id], |row| {
+                    row.get::<_, bool>(0)
+                })?,
+            })
         })
         .await
     }

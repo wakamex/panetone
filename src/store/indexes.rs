@@ -83,6 +83,17 @@ pub(super) const INPUT_RECORDED: &str = "
       AND json_extract(record_json, '$.input_sha256') IN (?3, ?4)
     LIMIT 1";
 
+pub(super) const TURN_END_AFTER: &str = "
+    SELECT created_at_ms FROM agent_events
+    WHERE agent_id = ?1 AND kind = 'turn_final' AND sequence > ?2
+    ORDER BY sequence LIMIT 1";
+
+pub(super) const IN_TURN: &str = "
+    SELECT COALESCE((SELECT MAX(sequence) FROM agent_events
+                     WHERE agent_id = ?1 AND kind = 'turn_started'), 0)
+         > COALESCE((SELECT MAX(sequence) FROM agent_events
+                     WHERE agent_id = ?1 AND kind = 'turn_final'), 0)";
+
 pub(super) const TURN_ORIGIN: &str = "
     SELECT channel, json_extract(record_json, '$.destination') FROM inbox
     WHERE json_extract(record_json, '$.proof.agent_id') = ?1
@@ -127,6 +138,8 @@ mod tests {
                 INPUT_RECORDED,
                 vec!["agent_events_input_request", "agent_events_input_hash"],
             ),
+            (TURN_END_AFTER, vec!["agent_events_kind"]),
+            (IN_TURN, vec!["agent_events_kind"]),
             (TURN_ORIGIN, vec!["inbox_proof"]),
             (UNRESOLVED_TERMINAL, vec!["workflows_unreturned"]),
             (DELIVERED_OUTBOX, vec!["outbox_receipt"]),
