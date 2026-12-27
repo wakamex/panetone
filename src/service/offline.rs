@@ -23,7 +23,9 @@ const SEND_PROOF_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// How long a workflow waits for the outbox worker to finish sending a post
 /// it took first; longer than a Telegram send's own deadline.
 const OUTBOX_HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-use crate::wakterm::{ContractError, EventRead, FakeWakterm, TerminalResult, WaktermCli};
+use crate::wakterm::{
+    ContractError, EventRead, FakeWakterm, TerminalResult, WaktermCli, harness_label,
+};
 
 const ACCEPTED_DETAIL: &str = "prompt accepted by Wakterm";
 const UNCONFIRMED_DETAIL: &str =
@@ -1562,13 +1564,15 @@ fn callback_envelope_from_value(workflow: &StoredWorkflow, returned: &ReturnDeli
     format!(
         "[Panetone asynchronous final return]\nFrom: {} ({})\nTo: {} ({})\nRequest ID: {}\nDelivery ID: {}\nStatus: {}\n\n{}",
         workflow.command.target,
-        workflow
-            .workflow
-            .submitted_target
-            .as_ref()
-            .map_or("unknown", |binding| binding.harness.as_str()),
+        harness_label(
+            workflow
+                .workflow
+                .submitted_target
+                .as_ref()
+                .map_or("unknown", |binding| binding.harness.as_str())
+        ),
         workflow.command.source,
-        returned.agent.source.harness,
+        harness_label(&returned.agent.source.harness),
         workflow.command.id,
         returned.mirror.effect_id,
         returned.result["status"].as_str().unwrap_or("unknown"),

@@ -98,8 +98,8 @@ elif [[ "$operation" == *"agent catalog"* ]]; then
   printf '%s\n' '{{"schema":"wakterm.agent-api.v1","agents":[{{"agent_id":"agent-target","incarnation_id":"target-incarnation-1","pane_id":22,"name":"display-name-does-not-match-route","harness":"codex","status":"idle","turn_state":"waiting_on_user","alive":true,"observed_at":"2026-08-17T00:00:00Z"}}]}}'
 elif [[ "$operation" == *"agent admit"* ]]; then
   prompt=$(cat)
-  [[ "$prompt" == *"From: Source (codex)"* ]]
-  [[ "$prompt" == *"To: Target (codex)"* ]]
+  [[ "$prompt" == *"From: Source (harness: codex)"* ]]
+  [[ "$prompt" == *"To: Target (harness: codex)"* ]]
   [[ "$operation" == *"agent-target --exact-agent-id --incarnation target-incarnation-1"* ]]
   request_id=""
   while (($#)); do

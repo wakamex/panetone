@@ -361,7 +361,7 @@ async fn explicit_steering_redirects_a_busy_target_once_and_returns_its_acknowle
     assert!(
         service.wakterm().steering_calls()[0]
             .prompt
-            .contains("From: source (codex)")
+            .contains("From: source (harness: codex)")
     );
 
     let duplicate = service

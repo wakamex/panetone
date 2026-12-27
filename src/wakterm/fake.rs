@@ -47,6 +47,17 @@ pub struct FakeWakterm {
     held: Mutex<std::collections::BTreeSet<String>>,
 }
 
+/// What a message's `From:` and `To:` lines say in brackets after the route
+/// title. A harness is named as one, since some are also titles of routes and
+/// would read as the address. Hooks tell senders outside Wakterm by the exact
+/// label `(external)`, so that one stays bare.
+pub(crate) fn harness_label(harness: &str) -> String {
+    match harness {
+        "external" => harness.to_owned(),
+        _ => format!("harness: {harness}"),
+    }
+}
+
 impl FakeWakterm {
     pub fn new(contract: WaktermContract) -> Self {
         Self {
@@ -207,9 +218,11 @@ impl FakeWakterm {
             "one-way"
         };
         format!(
-            "[Panetone cross-agent message]\nFrom: {} ({source_harness})\nTo: {} ({target_harness})\nRequest ID: {}\nReply mode: {reply}\n\n{}",
+            "[Panetone cross-agent message]\nFrom: {} ({})\nTo: {} ({})\nRequest ID: {}\nReply mode: {reply}\n\n{}",
             command.source,
+            harness_label(source_harness),
             command.target,
+            harness_label(target_harness),
             command.id,
             strip_invisible(&command.message)
         )
