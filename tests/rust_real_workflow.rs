@@ -99,7 +99,7 @@ elif [[ "$operation" == *"agent catalog"* ]]; then
 elif [[ "$operation" == *"agent admit"* ]]; then
   prompt=$(cat)
   [[ "$prompt" == *"From: Source (harness: codex)"* ]]
-  [[ "$prompt" == *"To: Target (harness: codex)"* ]]
+  [[ "$prompt" == *"To: Target"* ]]
   [[ "$operation" == *"agent-target --exact-agent-id --incarnation target-incarnation-1"* ]]
   request_id=""
   while (($#)); do

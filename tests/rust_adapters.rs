@@ -145,10 +145,9 @@ fn fake_wakterm_uses_exact_identity_stable_ids_and_labeled_envelopes() {
             timeout_ms: 0,
         },
         "codex",
-        "codex",
     );
     assert!(envelope.contains("From: ufopedia (harness: codex)"));
-    assert!(envelope.contains("To: wakterm (harness: codex)"));
+    assert!(envelope.contains("To: wakterm\n"));
     assert!(envelope.contains(&workflow_id.to_string()));
     assert!(envelope.contains("asynchronous final callback"));
 }
@@ -168,14 +167,17 @@ fn a_message_header_names_harnesses_and_leaves_external_senders_bare() {
         reply: false,
         timeout_ms: 0,
     };
-    let from_agent = FakeWakterm::envelope(&command, "endchat", "claude");
-    assert!(from_agent.starts_with(
-        "[Panetone cross-agent message]\nFrom: varro (harness: endchat)\nTo: wizo (harness: claude)\n"
-    ));
-    let from_outside = FakeWakterm::envelope(&command, "external", "endchat");
-    assert!(from_outside.starts_with(
-        "[Panetone cross-agent message]\nFrom: varro (external)\nTo: wizo (harness: endchat)\n"
-    ));
+    let from_agent = FakeWakterm::envelope(&command, "endchat");
+    assert!(
+        from_agent.starts_with(
+            "[Panetone cross-agent message]\nFrom: varro (harness: endchat)\nTo: wizo\n"
+        )
+    );
+    let from_outside = FakeWakterm::envelope(&command, "external");
+    assert!(
+        from_outside
+            .starts_with("[Panetone cross-agent message]\nFrom: varro (external)\nTo: wizo\n")
+    );
 }
 
 fn item(index: u128, kind: ChannelKind) -> OutboxItem {

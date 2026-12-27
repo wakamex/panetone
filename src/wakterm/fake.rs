@@ -47,10 +47,10 @@ pub struct FakeWakterm {
     held: Mutex<std::collections::BTreeSet<String>>,
 }
 
-/// What a message's `From:` and `To:` lines say in brackets after the route
-/// title. A harness is named as one, since some are also titles of routes and
-/// would read as the address. Hooks tell senders outside Wakterm by the exact
-/// label `(external)`, so that one stays bare.
+/// What a message's `From:` line says in brackets after the route title. A
+/// harness is named as one, since some are also titles of routes and would
+/// read as the address. Hooks tell senders outside Wakterm by the exact label
+/// `(external)`, so that one stays bare.
 pub(crate) fn harness_label(harness: &str) -> String {
     match harness {
         "external" => harness.to_owned(),
@@ -200,11 +200,11 @@ impl FakeWakterm {
             .clone()
     }
 
-    pub fn envelope(command: &SendCommand, source_harness: &str, target_harness: &str) -> String {
+    pub fn envelope(command: &SendCommand, source_harness: &str) -> String {
         let requested;
         let reply = if command.reply {
             requested = format!(
-                "reply requested. Answer when you have the answer, in this turn or a later one: put [panetone:reply] on its own line, outside code, in the message that holds the answer, or [panetone:reply {}] if you owe several replies. [panetone:progress] sends an update and keeps the request open. A reply that you cannot do it counts as an answer. Your final response does not reach the sender",
+                "reply requested. When you have the answer, put [panetone:reply {}] on its own line in the same message. Only that message reaches the sender.",
                 &command.id.to_string()[..8]
             );
             requested.as_str()
@@ -213,16 +213,15 @@ impl FakeWakterm {
         } else if source_harness == "external" {
             // The sender is outside Wakterm, often a script that has already
             // exited, and cannot be messaged back.
-            "one-way from outside Wakterm; no reply is expected. Your final response goes only to this route's chat, and the sender cannot be sent a message"
+            "one-way from outside Wakterm; the sender cannot be messaged"
         } else {
             "one-way"
         };
         format!(
-            "[Panetone cross-agent message]\nFrom: {} ({})\nTo: {} ({})\nRequest ID: {}\nReply mode: {reply}\n\n{}",
+            "[Panetone cross-agent message]\nFrom: {} ({})\nTo: {}\nRequest ID: {}\nReply mode: {reply}\n\n{}",
             command.source,
             harness_label(source_harness),
             command.target,
-            harness_label(target_harness),
             command.id,
             strip_invisible(&command.message)
         )

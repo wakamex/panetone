@@ -131,7 +131,7 @@ const FULL_NOTICES: usize = 10;
 /// notices from outside senders waited, such as job results during a long
 /// turn, all but the newest are one line each. Messages from other agents,
 /// urgent ones and ones that ask for a reply are always whole.
-fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
+fn batch_prompt(records: &[StoredWorkflow]) -> String {
     let is_notice = |record: &StoredWorkflow| {
         record.workflow.observed_source.harness == "external"
             && !record.command.reply
@@ -161,7 +161,6 @@ fn batch_prompt(records: &[StoredWorkflow], target_harness: &str) -> String {
             whole.push(FakeWakterm::envelope(
                 &record.command,
                 &record.workflow.observed_source.harness,
-                target_harness,
             ));
         }
     }
@@ -777,7 +776,7 @@ impl OfflineService {
             .await?
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
-        let prompt = batch_prompt(&records, &target.harness);
+        let prompt = batch_prompt(&records);
         let namespace = uuid::Uuid::new_v5(
             &uuid::Uuid::NAMESPACE_URL,
             b"https://panetone.dev/busy-batch/v1",
@@ -921,11 +920,8 @@ impl OfflineService {
             .await?
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_default();
-        let prompt = FakeWakterm::envelope(
-            &record.command,
-            &record.workflow.observed_source.harness,
-            &target.harness,
-        );
+        let prompt =
+            FakeWakterm::envelope(&record.command, &record.workflow.observed_source.harness);
         // Delivery can take minutes, so what follows it is stamped with the
         // time Wakterm answered, and a proof deadline gets its whole window.
         let started = std::time::Instant::now();
@@ -1562,7 +1558,7 @@ pub(crate) fn private_destination(route: &Route) -> Option<(ChannelKind, String)
 
 fn callback_envelope_from_value(workflow: &StoredWorkflow, returned: &ReturnDelivery) -> String {
     format!(
-        "[Panetone asynchronous final return]\nFrom: {} ({})\nTo: {} ({})\nRequest ID: {}\nDelivery ID: {}\nStatus: {}\n\n{}",
+        "[Panetone asynchronous final return]\nFrom: {} ({})\nTo: {}\nRequest ID: {}\nDelivery ID: {}\nStatus: {}\n\n{}",
         workflow.command.target,
         harness_label(
             workflow
@@ -1572,7 +1568,6 @@ fn callback_envelope_from_value(workflow: &StoredWorkflow, returned: &ReturnDeli
                 .map_or("unknown", |binding| binding.harness.as_str())
         ),
         workflow.command.source,
-        harness_label(&returned.agent.source.harness),
         workflow.command.id,
         returned.mirror.effect_id,
         returned.result["status"].as_str().unwrap_or("unknown"),
@@ -1611,7 +1606,7 @@ mod batch_tests {
         let small = (0..FULL_NOTICES)
             .map(|index| send(index, "external", false))
             .collect::<Vec<_>>();
-        let prompt = batch_prompt(&small, "claude");
+        let prompt = batch_prompt(&small);
         assert!(prompt.starts_with("10 messages arrived while you were busy, oldest first:"));
         assert!(prompt.contains("Last output: 0 rows"));
 
@@ -1619,7 +1614,7 @@ mod batch_tests {
         // two notices more than are carried whole.
         let mut records = vec![send(100, "claude", false), send(101, "external", true)];
         records.extend((0..FULL_NOTICES + 2).map(|index| send(index, "external", false)));
-        let prompt = batch_prompt(&records, "claude");
+        let prompt = batch_prompt(&records);
         assert!(prompt.starts_with("14 messages arrived while you were busy.\n\nThe 2 oldest"));
         for whole in [100, 101, 2, 11] {
             assert!(

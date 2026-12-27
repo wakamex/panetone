@@ -1044,9 +1044,9 @@ async fn a_sender_outside_wakterm_sends_one_way_under_its_own_name() {
     assert!(!refused.status.success());
     let prompt = fs::read_to_string(&admitted_prompt).unwrap();
     assert!(prompt.contains("From: orch (external)"), "{prompt}");
-    assert!(prompt.contains(
-        "Reply mode: one-way from outside Wakterm; no reply is expected. Your final response goes only to this route's chat, and the sender cannot be sent a message"
-    ));
+    assert!(
+        prompt.contains("Reply mode: one-way from outside Wakterm; the sender cannot be messaged")
+    );
     assert!(prompt.ends_with("hello from outside"));
 }
 

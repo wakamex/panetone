@@ -535,8 +535,10 @@ async fn a_reply_request_is_steered_into_a_busy_target_and_opens_a_reply_debt() 
     assert!(ack.reply_pending);
     assert!(ack.reply_detail.unwrap().contains("[panetone:reply]"));
     let steered = &service.wakterm().steering_calls()[0].prompt;
-    assert!(steered.contains("Reply mode: reply requested."));
-    assert!(steered.contains("[panetone:reply]"));
+    assert!(steered.contains(&format!(
+        "\nReply mode: reply requested. When you have the answer, put [panetone:reply {}] on its own line in the same message. Only that message reaches the sender.\n",
+        &request.id.to_string()[..8]
+    )));
     // Wakterm is not asked to correlate the request with a turn.
     assert!(!store.has_unresolved_terminal().await.unwrap());
     let debt = store.reply_debt(request.id).await.unwrap().unwrap();
