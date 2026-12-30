@@ -57,6 +57,17 @@ def store_problems(connection, now_ms):
         (REPORT_HEADER + "%",),
     ):
         problems[f"workflow:{request_id}"] = f"send {source} -> {target} unconfirmed ({request_id})"
+    # Sends that something other than a running turn, such as a dialog, keeps
+    # from their target. One problem for each target, however many wait.
+    for target, count, detail in connection.execute(
+        "SELECT json_extract(record_json, '$.command.target') AS target, count(*),"
+        " max(CASE WHEN json_extract(record_json, '$.workflow.target_admission_receipt.status') = 'blocked'"
+        "   THEN coalesce(json_extract(record_json, '$.workflow.target_admission_receipt.detail'), '') END) AS detail"
+        " FROM workflows WHERE state = 'awaiting_target_idle' AND created_at_ms < ?"
+        " GROUP BY target HAVING detail IS NOT NULL",
+        (now_ms - STUCK_INBOX_MS,),
+    ):
+        problems[f"held:{target}"] = f"{count} sends to {target} held for over 10 minutes: {snippet(detail)}"
     for request_id, detail in connection.execute(
         "SELECT request_id, json_extract(record_json, '$.result.message')"
         " FROM return_deliveries WHERE agent_state = 'indeterminate'"

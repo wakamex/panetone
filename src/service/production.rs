@@ -796,11 +796,13 @@ impl ProductionService {
                     match self.queued_for_idle(&serving).await {
                         Ok((proven, waiting)) => {
                             settled += proven;
-                            for (route, agent_id, queued) in waiting {
+                            for (route, agent_id, queued, held) in waiting {
                                 attempted += 1;
                                 serving.insert(agent_id.clone());
                                 deliveries.push(async move {
-                                    (agent_id, self.deliver_queued(&route, &queued).await)
+                                    let delivered = self.deliver_queued(&route, &queued).await;
+                                    let told = self.tell_senders_of_held(&held).await;
+                                    (agent_id, delivered.and(told))
                                 });
                             }
                         }
@@ -875,6 +877,7 @@ impl ProductionService {
             if serving.contains(&binding.agent_id) || owed.contains(&binding.agent_id) {
                 continue;
             }
+            let held = held_too_long(&queued, now);
             // Wakterm would only refuse an agent in the middle of a turn, so
             // its queued messages wait without asking until the turn ends.
             // Its agent list can go on showing a turn that never started,
@@ -899,7 +902,7 @@ impl ProductionService {
                 }
             }
             let agent_id = binding.agent_id.clone();
-            idle.push((route.with_agent(binding), agent_id, queued));
+            idle.push((route.with_agent(binding), agent_id, queued, held));
         }
         Ok((settled, idle))
     }
@@ -972,15 +975,91 @@ impl ProductionService {
     /// Tells the agent that sent a queued message that it was not delivered.
     /// Its acknowledgement said the message was queued, and the failure is
     /// otherwise posted only in the target's channel, which the sender does
-    /// not read. A sender outside Wakterm, or one no longer running, is not
-    /// told.
+    /// not read.
     async fn tell_sender_queued_send_ended(
         &self,
         queued: &crate::store::StoredWorkflow,
         state: WorkflowState,
         detail: &str,
     ) -> Result<(), String> {
-        if queued.workflow.observed_source.harness == "external" {
+        let outcome = if state == WorkflowState::Failed {
+            format!(
+                "was not delivered: {detail}. Nothing was typed into {}; send it again once that is fixed.",
+                queued.command.target
+            )
+        } else {
+            format!(
+                "may not have been delivered{}{detail}. Check {} before sending it again.",
+                if detail.is_empty() { "" } else { ": " },
+                queued.command.target
+            )
+        };
+        let message = format!(
+            "{OWN_NOTICE} Your queued message {} to {} (\"{}\") {outcome}",
+            queued.command.id,
+            queued.command.target,
+            crate::service::offline::request_summary(&queued.command.message)
+        );
+        self.tell_sender(queued, b"queued-send-ended", message)
+            .await
+    }
+
+    /// Tells each agent whose messages a dialog, a draft or the like has kept
+    /// from their target for long, once, what holds them. Its acknowledgement
+    /// said only that they were queued. `held` has one entry for each sender.
+    async fn tell_senders_of_held(&self, held: &[HeldSends]) -> Result<(), String> {
+        for HeldSends {
+            oldest,
+            count,
+            reason,
+        } in held
+        {
+            // The attempt just made may have delivered it.
+            let waiting = self
+                .store
+                .get_workflow(oldest.command.id)
+                .await
+                .map_err(error_string)?
+                .is_some_and(|now| now.workflow.state == WorkflowState::AwaitingTargetIdle);
+            if !waiting {
+                continue;
+            }
+            let since = chrono::DateTime::from_timestamp_millis(oldest.created_at_ms)
+                .map(|time| {
+                    time.with_timezone(&chrono::Local)
+                        .format("%b %-d %-I:%M %p")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let target = &oldest.command.target;
+            let message = format!(
+                "{OWN_NOTICE} {target} has not received {count} of your messages; the oldest is from {since}, {} (\"{}\"): {reason}. Panetone delivers them in order once {target} can take input; do not send them again.",
+                oldest.command.id,
+                crate::service::offline::request_summary(&oldest.command.message)
+            );
+            self.tell_sender(oldest, HELD_NOTICE, message).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends the agent that sent a queued message one notice of a kind about
+    /// it, from the target's route. A sender outside Wakterm, or one no longer
+    /// running, is not told.
+    async fn tell_sender(
+        &self,
+        queued: &crate::store::StoredWorkflow,
+        kind: &[u8],
+        message: String,
+    ) -> Result<(), String> {
+        let id = WorkflowId::new(Uuid::new_v5(&queued.command.id.as_uuid(), kind));
+        if queued.workflow.observed_source.harness == "external"
+            || self
+                .store
+                .get_workflow(id)
+                .await
+                .map_err(error_string)?
+                .is_some()
+        {
             return Ok(());
         }
         let routes = (
@@ -1002,31 +1081,11 @@ impl ProductionService {
         else {
             return Ok(());
         };
-        let outcome = if state == WorkflowState::Failed {
-            format!(
-                "was not delivered: {detail}. Nothing was typed into {}; send it again once that is fixed.",
-                queued.command.target
-            )
-        } else {
-            format!(
-                "may not have been delivered{}{detail}. Check {} before sending it again.",
-                if detail.is_empty() { "" } else { ": " },
-                queued.command.target
-            )
-        };
         let command = SendCommand {
-            id: WorkflowId::new(Uuid::new_v5(
-                &queued.command.id.as_uuid(),
-                b"queued-send-ended",
-            )),
+            id,
             source: queued.command.target.clone(),
             target: queued.command.source.clone(),
-            message: format!(
-                "[Panetone] Your queued message {} to {} (\"{}\") {outcome}",
-                queued.command.id,
-                queued.command.target,
-                crate::service::offline::request_summary(&queued.command.message)
-            ),
+            message,
             return_final: false,
             mode: SendMode::Steer,
             reply: false,
@@ -1044,7 +1103,7 @@ impl ProductionService {
         {
             Ok(_) => Ok(()),
             Err(error) => {
-                tracing::warn!(error = %error, request = %queued.command.id, "the sender of a failed queued message was not told");
+                tracing::warn!(error = %error, request = %queued.command.id, "the sender of a queued message was not told what became of it");
                 Ok(())
             }
         }
@@ -4332,8 +4391,69 @@ const BUSY_REPROBE_MS: i64 = 60_000;
 const STEER_RETRY_MS: i64 = 5_000;
 
 /// The messages queued for one idle agent, oldest first, with its live route
-/// and agent ID.
-type QueuedForAgent = (Route, String, Vec<crate::store::StoredWorkflow>);
+/// and agent ID, and those of them their senders should hear are held.
+type QueuedForAgent = (
+    Route,
+    String,
+    Vec<crate::store::StoredWorkflow>,
+    Vec<HeldSends>,
+);
+
+/// How long something other than a running turn may hold a queued message
+/// before its sender is told.
+const HELD_NOTICE_AFTER_MS: i64 = 10 * 60_000;
+
+/// The kind of notice about held messages, from which its request ID derives.
+const HELD_NOTICE: &[u8] = b"queued-send-held";
+
+/// Opens the messages Panetone itself writes to an agent about its sends.
+const OWN_NOTICE: &str = "[Panetone]";
+
+/// One sender's messages that an agent has long been unable to take.
+struct HeldSends {
+    oldest: crate::store::StoredWorkflow,
+    count: usize,
+    reason: String,
+}
+
+/// The messages of an agent's queue, given oldest first, that something other
+/// than a running turn, such as a dialog or a draft, has held long enough to
+/// tell their senders, by sender. What Wakterm refused one message for holds
+/// those queued with it too. A notice Panetone wrote is left out: the agent it
+/// names as sender did not send it.
+fn held_too_long(queued: &[crate::store::StoredWorkflow], now_ms: i64) -> Vec<HeldSends> {
+    let Some(refused) = queued
+        .iter()
+        .filter_map(|workflow| workflow.workflow.target_admission_receipt.as_ref())
+        .find(|receipt| receipt.status == AdmissionStatus::Blocked)
+    else {
+        return Vec::new();
+    };
+    let reason = refused
+        .detail
+        .as_deref()
+        .unwrap_or("it cannot take input now");
+    let mut held: Vec<HeldSends> = Vec::new();
+    for workflow in queued {
+        if workflow.command.message.starts_with(OWN_NOTICE) {
+            continue;
+        }
+        let sender = &workflow.workflow.observed_source.agent_id;
+        match held
+            .iter_mut()
+            .find(|sends| sends.oldest.workflow.observed_source.agent_id == *sender)
+        {
+            Some(sends) => sends.count += 1,
+            None => held.push(HeldSends {
+                oldest: workflow.clone(),
+                count: 1,
+                reason: reason.to_owned(),
+            }),
+        }
+    }
+    held.retain(|sends| now_ms - sends.oldest.created_at_ms >= HELD_NOTICE_AFTER_MS);
+    held
+}
 
 /// How often queued messages are looked at again while a delivery is still
 /// waiting for its agent.
@@ -8491,6 +8611,77 @@ fi
         .expect("the slow delivery held up the other");
         assert_eq!(served.unwrap(), 2);
         assert_eq!(state(slow).await, WorkflowState::Completed);
+        // A dialog holds messages for one target: their sender hears once how
+        // many wait and why, though not before ten minutes have passed.
+        // The later messages queue behind the first without being offered.
+        workflows
+            .wakterm()
+            .script_receipts([AdmissionStatus::Blocked]);
+        let held_ids = [908, 909, 910].map(|id| WorkflowId::new(Uuid::from_u128(id)));
+        for (id, at) in [(908, now_ms()), (909, now_ms()), (910, now_ms())] {
+            workflows
+                .submit(
+                    command(id, &submitted_target),
+                    &source,
+                    &submitted_target,
+                    at,
+                )
+                .await
+                .unwrap();
+        }
+        let notices = || {
+            workflows
+                .wakterm()
+                .calls()
+                .into_iter()
+                .filter(|call| call.prompt.contains("has not received"))
+                .collect::<Vec<_>>()
+        };
+        workflows
+            .wakterm()
+            .script_receipts([AdmissionStatus::Blocked]);
+        service.busy_once().await.unwrap();
+        assert!(notices().is_empty(), "told too early");
+        let mut oldest = store.get_workflow(held_ids[0]).await.unwrap().unwrap();
+        oldest.created_at_ms -= HELD_NOTICE_AFTER_MS;
+        let held = held_too_long(std::slice::from_ref(&oldest), now_ms());
+        assert_eq!((held.len(), held[0].count), (1, 1));
+        let mut own = oldest.clone();
+        own.command.message = format!("{OWN_NOTICE} a notice");
+        assert!(held_too_long(&[own], now_ms()).is_empty());
+        let queued = [
+            oldest.clone(),
+            store.get_workflow(held_ids[1]).await.unwrap().unwrap(),
+        ];
+        for _ in 0..2 {
+            let held = held_too_long(&queued, now_ms());
+            service.tell_senders_of_held(&held).await.unwrap();
+        }
+        let told = notices();
+        assert_eq!(told.len(), 1, "told once");
+        assert_eq!(told[0].binding.agent_id, "agent-source");
+        assert!(told[0].prompt.contains(
+            "[Panetone] success has not received 2 of your messages; the oldest is from "
+        ));
+        assert!(
+            told[0]
+                .prompt
+                .contains("(\"request 908\"): fake Blocked. Panetone delivers them in order")
+        );
+        // Once the dialog is gone they arrive, and nothing more is said.
+        service.busy_once().await.unwrap();
+        for id in held_ids {
+            let state = store
+                .get_workflow(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .workflow
+                .state;
+            assert_eq!(state, WorkflowState::Completed);
+        }
+        service.tell_senders_of_held(&held).await.unwrap();
+        assert_eq!(notices().len(), 1);
         drop(service);
         drop(workflows);
         store.shutdown().await.unwrap();

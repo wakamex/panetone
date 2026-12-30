@@ -135,6 +135,11 @@ class StoreProblems(unittest.TestCase):
             ("workflows", "w3", None, "indeterminate", '{"command": {"source": "p", "target": "p", "message": "Panetone watch found new problems:\\n- x"}}', 0),
             # Unconfirmed, but its target has replied, so it took the message.
             ("workflows", "w4", None, "indeterminate", '{"command": {"source": "a", "target": "b"}}', 0),
+            ("workflows", "w5", None, "awaiting_target_idle", '{"command": {"target": "stuck"}, "workflow": {"target_admission_receipt": {"status": "blocked", "detail": "a dialog"}}}', 0),
+            ("workflows", "w6", None, "awaiting_target_idle", '{"command": {"target": "stuck"}, "workflow": {}}', 1),
+            # Waits for a turn to end, or not for long yet.
+            ("workflows", "w7", None, "awaiting_target_idle", '{"command": {"target": "busy"}, "workflow": {"target_admission_receipt": {"status": "busy"}}}', 0),
+            ("workflows", "w8", None, "awaiting_target_idle", '{"command": {"target": "new"}, "workflow": {"target_admission_receipt": {"status": "blocked"}}}', 999_900_000),
         ]
         for table, key, channel, state, record, created in rows:
             self.db.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?)", (key, channel, state, record, created))
@@ -143,9 +148,10 @@ class StoreProblems(unittest.TestCase):
         problems = store_problems(self.db, 1_000_000_000)
         self.assertEqual(
             sorted(problems),
-            ["inbox:i1:indeterminate", "inbox:i2:pending", "outbox:o1", "outbox:o3", "return:r1", "workflow:w1"],
+            ["held:stuck", "inbox:i1:indeterminate", "inbox:i2:pending", "outbox:o1", "outbox:o3", "return:r1", "workflow:w1"],
         )
         self.assertIn("Bad Gateway", problems["outbox:o1"])
+        self.assertEqual(problems["held:stuck"], "2 sends to stuck held for over 10 minutes: a dialog")
 
 
 if __name__ == "__main__":
