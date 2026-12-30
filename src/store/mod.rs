@@ -2287,15 +2287,17 @@ fn ingest_event(
 /// Tells the owner when an agent's turn that their own message started ends
 /// with nothing posted, as when the model returns an empty answer, so the
 /// message does not look ignored. A turn the agent closed with
-/// <panetone:no-reply> said what it meant, and an aborted turn is reported
-/// as a failure already.
+/// <panetone:no-reply> said what it meant, an aborted turn is reported as a
+/// failure already, and a slash command such as `/clear` can print nothing.
 fn tell_owner_of_silent_turn(
     transaction: &Transaction<'_>,
     route: &Route,
     event: &EventRecord,
     now_ms: i64,
 ) -> StoreResult<()> {
-    if event.fields.get("outcome").and_then(|value| value.as_str()) != Some("completed")
+    let field = |name| event.fields.get(name).and_then(Value::as_str);
+    if field("outcome") != Some("completed")
+        || field("reason") == Some("command")
         || (event
             .observed_at_ms()
             .is_some_and(|observed| now_ms - observed > STALE_OUTPUT_MS)

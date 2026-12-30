@@ -392,6 +392,54 @@ async fn a_turn_ended_without_a_reply_is_not_projected() {
 }
 
 #[tokio::test]
+async fn what_a_slash_command_printed_is_projected() {
+    let directory = tempdir().unwrap();
+    let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();
+    let route = route();
+    store.save_route(route.clone(), 1).await.unwrap();
+    let mut effort = policy_aborted_final();
+    effort.fields.insert("outcome".into(), "completed".into());
+    effort.fields.insert("reason".into(), "command".into());
+    effort
+        .fields
+        .insert("detail".into(), serde_json::Value::Null);
+    effort
+        .fields
+        .insert("text".into(), "Set effort level to high\n".into());
+    // `/clear` prints nothing.
+    let mut clear = effort.clone();
+    clear.sequence += 1;
+    clear.event_id = "clear-final".into();
+    clear.fields.insert("text".into(), serde_json::Value::Null);
+    store
+        .initialize_event_cursor(effort.sequence - 1)
+        .await
+        .unwrap();
+
+    let outcome = store
+        .ingest_agent_events(
+            effort.sequence - 1,
+            clear.sequence,
+            vec![effort, clear],
+            live_agents(&route),
+            3,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.visible_outputs, 1);
+    let bodies = store
+        .pending_outbox()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.body)
+        .collect::<Vec<_>>();
+    assert_eq!(bodies, ["Set effort level to high"]);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn completed_final_and_aborted_final_without_detail_are_not_projected() {
     let directory = tempdir().unwrap();
     let store = StoreHandle::open(directory.path().join("state.sqlite3")).unwrap();
@@ -2079,6 +2127,8 @@ async fn a_turn_the_owner_started_that_ends_silent_is_reported_to_the_owner() {
         (1_u128, "[direct message] first?"),
         (2, "[direct message] second?"),
         (3, "[direct message] third?"),
+        (4, "/effort high"),
+        (5, "/clear"),
     ] {
         let mut item = panetone::store::InboxItem {
             id: panetone::domain::EffectId::new(Uuid::from_u128(id)),
@@ -2135,7 +2185,7 @@ async fn a_turn_the_owner_started_that_ends_silent_is_reported_to_the_owner() {
     store
         .ingest_agent_events(
             100,
-            111,
+            117,
             vec![
                 // The model returns nothing: the owner is told.
                 event(101, "turn_started", serde_json::json!({})),
@@ -2179,6 +2229,30 @@ async fn a_turn_the_owner_started_that_ends_silent_is_reported_to_the_owner() {
                     "turn_final",
                     serde_json::json!({"outcome": "completed", "text": "<panetone:no-reply>"}),
                 ),
+                // What a slash command printed answers it, and one that
+                // prints nothing did what was asked.
+                event(112, "turn_started", serde_json::json!({})),
+                event(
+                    113,
+                    "input_accepted",
+                    serde_json::json!({"input_sha256": hash("/effort high")}),
+                ),
+                event(
+                    114,
+                    "turn_final",
+                    serde_json::json!({"outcome": "completed", "reason": "command", "text": "Set effort level to high"}),
+                ),
+                event(115, "turn_started", serde_json::json!({})),
+                event(
+                    116,
+                    "input_accepted",
+                    serde_json::json!({"input_sha256": hash("/clear")}),
+                ),
+                event(
+                    117,
+                    "turn_final",
+                    serde_json::json!({"outcome": "completed", "reason": "command"}),
+                ),
             ],
             live_agents(&route),
             3,
@@ -2203,6 +2277,10 @@ async fn a_turn_the_owner_started_that_ends_silent_is_reported_to_the_owner() {
                 "direct:uuid-owner".to_owned()
             ),
             ("Second answer.".to_owned(), "direct:uuid-owner".to_owned()),
+            (
+                "Set effort level to high".to_owned(),
+                "direct:uuid-owner".to_owned()
+            ),
         ]
     );
     store.shutdown().await.unwrap();
